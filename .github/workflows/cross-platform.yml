@@ -101,3 +101,11 @@ jobs:
           & .\install.ps1 -Package $tgz
           & "$prefix\ramcp.cmd" --version
           if ($LASTEXITCODE -ne 0) { throw "installed ramcp failed with exit $LASTEXITCODE" }
+          # Also exercise the Windows PowerShell 5.1 host, not only pwsh 7.
+          $prefix51 = Join-Path $env:RUNNER_TEMP 'ramcp-install-prefix-winps51'
+          New-Item -ItemType Directory -Path $prefix51 -Force | Out-Null
+          $env:npm_config_prefix = $prefix51
+          & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Package $tgz
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 under Windows PowerShell 5.1 failed with exit $LASTEXITCODE" }
+          & "$prefix51\ramcp.cmd" --version
+          if ($LASTEXITCODE -ne 0) { throw "installed ramcp under Windows PowerShell 5.1 failed with exit $LASTEXITCODE" }
