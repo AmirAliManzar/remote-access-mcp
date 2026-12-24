@@ -1,0 +1,103 @@
+name: Cross-platform
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [20, 22]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install real shells (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq zsh fish dash ksh
+      - name: Install fish (macOS)
+        if: runner.os == 'macOS'
+        run: brew install fish
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Type check
+        run: npm run lint
+      - name: Build
+        run: npm run build
+      - name: Full test suite
+        run: npm test -- --reporter=dot
+      - name: Verify required real shells are present
+        run: |
+          node --input-type=module -e "
+            import { availableShells, describeShells } from './dist/core/shell.js';
+            const available = availableShells();
+            console.log('default:', describeShells().defaultShell, 'available:', available.join(', '));
+            const required = process.platform === 'win32'
+              ? ['cmd', 'powershell']
+              : process.platform === 'darwin'
+                ? ['bash', 'zsh', 'fish']
+                : ['bash', 'zsh', 'fish', 'sh', 'dash', 'ksh'];
+            const missing = required.filter((s) => !available.includes(s));
+            if (missing.length) { console.error('Missing real shells:', missing.join(', ')); process.exit(1); }
+          "
+      - name: Show PowerShell versions (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Write-Host "pwsh: $($PSVersionTable.PSVersion)"
+          & powershell.exe -NoLogo -NoProfile -Command 'Write-Host "Windows PowerShell: $($PSVersionTable.PSVersion)"'
+      - name: Installer smoke — Linux (Node 22)
+        if: runner.os == 'Linux' && matrix.node == 22
+        run: |
+          set -euo pipefail
+          packdir="$RUNNER_TEMP/ramcp-pack"
+          prefix="$RUNNER_TEMP/ramcp-install-prefix"
+          mkdir -p "$packdir" "$prefix"
+          tgz="$(npm pack --silent --pack-destination "$packdir" | tail -1)"
+          env npm_config_prefix="$prefix" RAMCP_PACKAGE_SPEC="$packdir/$tgz" NO_COLOR=1 bash install.sh
+          "$prefix/bin/ramcp" --version
+      - name: Installer smoke — macOS (Node 22)
+        if: runner.os == 'macOS' && matrix.node == 22
+        run: |
+          set -euo pipefail
+          packdir="$RUNNER_TEMP/ramcp-pack"
+          prefix="$RUNNER_TEMP/ramcp-install-prefix"
+          mkdir -p "$packdir" "$prefix"
+          tgz="$(npm pack --silent --pack-destination "$packdir" | tail -1)"
+          env npm_config_prefix="$prefix" RAMCP_PACKAGE_SPEC="$packdir/$tgz" NO_COLOR=1 bash install.sh
+          "$prefix/bin/ramcp" --version
+      - name: Installer smoke — Windows (Node 22)
+        if: runner.os == 'Windows' && matrix.node == 22
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packDir = Join-Path $env:RUNNER_TEMP 'ramcp-pack'
+          $prefix = Join-Path $env:RUNNER_TEMP 'ramcp-install-prefix'
+          New-Item -ItemType Directory -Path $packDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $prefix -Force | Out-Null
+          $packed = & npm.cmd pack --pack-destination $packDir --silent
+          if ($LASTEXITCODE -ne 0) { throw "npm pack failed with exit $LASTEXITCODE" }
+          $tgzName = ($packed | Select-Object -Last 1).Trim()
+          $tgz = Join-Path $packDir $tgzName
+          if (-not (Test-Path $tgz)) { throw "npm pack did not produce $tgz" }
+          $env:npm_config_prefix = $prefix
+          & .\install.ps1 -Package $tgz
+          & "$prefix\ramcp.cmd" --version
+          if ($LASTEXITCODE -ne 0) { throw "installed ramcp failed with exit $LASTEXITCODE" }
