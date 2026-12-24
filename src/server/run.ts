@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { loadLiveConfig } from '../core/config.js';
 import { buildApp } from './app.js';
 import { startScheduler } from '../tools/schedule.js';
-import { platformLabel, writeRuntimeState, clearRuntimeState, dataDir } from '../core/platform.js';
+import { platformLabel, writeRuntimeState, clearRuntimeState, dataDir, isMainModule } from '../core/platform.js';
 import { executeShell } from '../core/shell.js';
 import { type TunnelHandle } from '../core/tunnel.js';
 import { startTunnelProvider, startTunnelAuto, verifyTunnelHealth, TUNNEL_PROVIDERS, type TunnelProviderName } from '../core/tunnel-providers.js';
@@ -343,7 +343,7 @@ export async function runServer(opts: {
 }
 
 // Direct execution: `node dist/server/run.js`
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainModule(import.meta.url)) {
   runServer({ tunnel: process.argv.includes('--tunnel') }).catch((e) => {
     console.error(e);
     process.exit(1);

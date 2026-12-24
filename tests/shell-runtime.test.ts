@@ -109,7 +109,8 @@ describe('real shell execution on this host', () => {
       expect(result.timedOut).toBe(false);
       expect(stdout).toContain(successMarker(shell));
       expect(stdout).toContain('unicode:سلام');
-      expect(stdout).toContain('quote:a b');
+      // cmd.exe's echo preserves surrounding quotes; POSIX printf does not.
+      expect(stdout).toContain(shell === 'cmd' ? 'quote:"a b"' : 'quote:a b');
     }, 20_000);
 
     it.skipIf(!shouldRun)(`${shell}: preserves non-zero exit code and output before failure`, async () => {

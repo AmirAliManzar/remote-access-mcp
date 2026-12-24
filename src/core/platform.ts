@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 export type Platform = 'linux' | 'darwin' | 'win32';
 
@@ -114,4 +115,22 @@ export function hasSystemd(): boolean {
 /** Human label for banners and `ramcp doctor`. */
 export function platformLabel(): string {
   return `${platform()} ${os.release()} (${os.arch()})`;
+}
+
+/**
+ * True when the module identified by `metaUrl` is the script Node was asked to
+ * run. Comparing import.meta.url with `file://${argv[1]}` fails on Windows
+ * (file:///D:/... vs file://D:\...) and for paths containing spaces or
+ * non-ASCII characters because URLs are percent-encoded. Use real paths on
+ * both sides and the same platform-aware comparison as the policy engine.
+ */
+export function isMainModule(metaUrl: string, argvPath: string | undefined = process.argv[1]): boolean {
+  if (!argvPath) return false;
+  try {
+    const self = fs.realpathSync.native(fileURLToPath(metaUrl));
+    const entry = fs.realpathSync.native(path.resolve(argvPath));
+    return normalizePathForCompare(self) === normalizePathForCompare(entry);
+  } catch {
+    return false;
+  }
 }

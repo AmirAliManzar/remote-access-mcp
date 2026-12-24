@@ -2,9 +2,10 @@ import { describe, it, expect } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import {
   platform, isWindows, isMac, isLinux, which, dataDir,
-  normalizePathForCompare, platformLabel,
+  normalizePathForCompare, platformLabel, isMainModule,
 } from '../src/core/platform.js';
 import { childEnv, prepareShellInvocation, resolveShell } from '../src/core/shell.js';
 import { isPathAllowed, resolveReal, type PolicyConfig } from '../src/core/policy.js';
@@ -48,6 +49,17 @@ describe('platform layer', () => {
 
   it('platformLabel is human readable', () => {
     expect(platformLabel()).toContain(platform());
+  });
+
+  it('detects a direct entrypoint using real paths regardless of URL encoding or Windows separators', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp main '));
+    const entry = path.join(tmp, 'run.js');
+    fs.writeFileSync(entry, '');
+    const href = pathToFileURL(entry).href;
+    expect(isMainModule(href, entry)).toBe(true);
+    expect(isMainModule(href, path.join(tmp, 'other.js'))).toBe(false);
+    expect(isMainModule(href, undefined)).toBe(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 });
 
