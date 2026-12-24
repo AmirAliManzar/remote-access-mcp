@@ -106,8 +106,11 @@ background jobs, and scheduled jobs:
   silently fall back.
 - `buildShellInvocation()` uses native flags (`-lc` for bash/zsh/fish, `-c` for
   sh/dash/ksh), PowerShell UTF-16LE `-EncodedCommand` with UTF-8 output and
-  exit-code preservation, and verbatim `cmd.exe /d /s /c` quoting with code
-  page 65001.
+  exit-code preservation, and cmd.exe via a private UTF-8 batch file that
+  switches to code page 65001 and is cleaned up after the child closes.
+- `isMainModule()` in `core/platform.ts` compares real filesystem paths, not
+  `import.meta.url` strings, so direct `dist/server/run.js` launches work on
+  Windows and in paths containing spaces.
 - `executeShell()` runs without Node `shell:true`, collects bounded byte
   buffers, reports real exit status, and owns a process group on POSIX;
   Windows uses `taskkill /T /F`. This prevents grandchildren holding pipes

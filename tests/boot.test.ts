@@ -31,17 +31,21 @@ describe('production boot (pure ESM)', () => {
     });
     let stderr = '';
     child.stderr.on('data', (d) => { stderr += d.toString(); });
-    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+    let closed = false;
+    const closedPromise = new Promise<void>((resolve) => child.once('close', () => { closed = true; resolve(); }));
 
     // Give it 2s to boot, then check it is STILL running (not crashed)
     await new Promise((r) => setTimeout(r, 2000));
     const stillAlive = child.exitCode === null && !child.killed;
     child.kill('SIGTERM');
-    await Promise.race([closed, new Promise((r) => setTimeout(r, 5_000))]);
-    if (child.exitCode === null) child.kill('SIGKILL');
+    await Promise.race([closedPromise, new Promise((r) => setTimeout(r, 5_000))]);
+    if (!closed) {
+      child.kill('SIGKILL');
+      await Promise.race([closedPromise, new Promise((r) => setTimeout(r, 2_000))]);
+    }
 
     expect(stillAlive).toBe(true);
-    expect(child.exitCode).not.toBeNull();
+    expect(closed).toBe(true);
     expect(stderr).not.toContain('ReferenceError');
   }, 15_000);
 });

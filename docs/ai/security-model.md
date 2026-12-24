@@ -128,7 +128,8 @@ Approval records are durable and protected by a filesystem lock. A granted appro
 Shell commands run with the token's explicit shell choice or the documented
 `auto` order. Missing/unsupported shells fail closed. PowerShell uses encoded
 commands rather than interpolating into a host shell; cmd.exe receives a
-verbatim argv built without `shell:true`. Timeout/cancel terminates the process
-tree so orphaned children cannot keep pipes or work alive.
+private, per-command batch file path via argv without `shell:true`, and the
+directory is removed after the child closes. Timeout/cancel terminates the
+process tree so orphaned children cannot keep pipes or work alive.
 
 Plugins are a trusted in-process extension mechanism. Entrypoints cannot escape their plugin directory, but JavaScript executed by an installed trusted plugin has the gateway process privileges; plugin installation is therefore an administrative trust boundary, not a sandbox.
