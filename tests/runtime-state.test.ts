@@ -2,19 +2,19 @@ import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
 import {
   writeRuntimeState, readRuntimeState, clearRuntimeState,
   runtimeStatePath, dataDir,
 } from '../src/core/platform.js';
-
-const exec = promisify(execFile);
+import { dataDirForHome, isolatedEnv } from './helpers.js';
 
 // Point every helper at an isolated HOME so tests never touch real state.
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-rt-'));
 beforeEach(() => {
   process.env.HOME = tmpHome;
+  process.env.USERPROFILE = tmpHome;
+  process.env.APPDATA = path.join(tmpHome, 'AppData', 'Roaming');
   if (fs.existsSync(runtimeStatePath())) fs.rmSync(runtimeStatePath());
 });
 afterAll(() => { try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* gone */ } });
@@ -59,36 +59,49 @@ describe('runtime state (live tunnel bookkeeping)', () => {
 describe('tunnel never clobbers config', () => {
   it('gateway writes runtime state and cleans it up on exit', async () => {
     const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-rt-live-'));
-    const run = (args: string[]) => exec(process.execPath, [
-      path.resolve(__dirname, '..', 'dist', 'server', 'run.js'), ...args,
+    const child = spawn(process.execPath, [
+      path.resolve(__dirname, '..', 'dist', 'server', 'run.js'),
     ], {
-      env: { ...process.env, HOME: cliHome, RAMCP_PORT: String(19777 + Math.floor(Math.random() * 200)), RAMCP_TOKEN: 'rt-live-check' },
-      timeout: 20_000,
+      env: isolatedEnv(cliHome, {
+        RAMCP_PORT: String(19777 + Math.floor(Math.random() * 200)),
+        RAMCP_TOKEN: 'rt-live-check',
+        RAMCP_HOST: '127.0.0.1',
+      }),
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    // Boot the gateway for ~2.5s then SIGTERM it.
-    const p = (async () => run([]))();
-    await new Promise((r) => setTimeout(r, 2500));
-
-    // While running: runtime state exists and config public_host is untouched
-    const rt = JSON.parse(fs.readFileSync(
-      path.join(cliHome, ...relativeRuntimePath()), 'utf8',
-    ));
-    expect(rt.pid).toBeGreaterThan(0);
-    const cfgFile = findConfig(cliHome);
-    if (cfgFile) {
-      const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-      expect(cfg.public_host).not.toContain('trycloudflare.com');
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    const closed = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
+    const runtimeFile = path.join(dataDirForHome(cliHome), 'runtime.json');
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!fs.existsSync(runtimeFile)) {
+        if (child.exitCode !== null) throw new Error(`gateway exited before writing runtime state: ${stderr}`);
+        if (Date.now() > deadline) throw new Error(`gateway did not write runtime state in time: ${stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      // While running: runtime state exists and config public_host is untouched.
+      const rt = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'));
+      expect(rt.pid).toBe(child.pid);
+      const cfgFile = findConfig(cliHome);
+      if (cfgFile) {
+        const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        expect(cfg.public_host).not.toContain('trycloudflare.com');
+      }
+    } finally {
+      if (child.exitCode === null) child.kill('SIGTERM');
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 8_000))]);
+      if (child.exitCode === null) child.kill('SIGKILL');
     }
-    await p.catch(() => {}); // SIGTERM → non-zero, expected
-  }, 30_000);
+    // Unix handles the signal and removes runtime.json in its shutdown hook.
+    // Windows force-terminates a child; the dead-PID check makes a stale file
+    // harmless, so only assert physical cleanup on POSIX.
+    if (process.platform !== 'win32') {
+      expect(fs.existsSync(runtimeFile)).toBe(false);
+    }
+    expect(readRuntimeState()).toBeNull();
+  }, 15_000);
 });
-
-function relativeRuntimePath(): string[] {
-  // runtime.json sits directly in dataDir(); derive from dataDir() root name.
-  const abs = runtimeStatePath();
-  const home = process.env.HOME || os.homedir();
-  return path.relative(home, abs).split(path.sep);
-}
 
 function findConfig(home: string): string | null {
   const candidates = [

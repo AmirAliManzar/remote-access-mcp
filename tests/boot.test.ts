@@ -4,6 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { isolatedEnv } from './helpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUN_JS = path.resolve(__dirname, '..', 'dist', 'server', 'run.js');
@@ -19,13 +20,12 @@ describe('production boot (pure ESM)', () => {
     expect(fs.existsSync(RUN_JS)).toBe(true);
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-boot-'));
 
-    const child = spawn('node', [RUN_JS], {
-      env: {
-        ...process.env,
-        HOME: tmpHome,
+    const child = spawn(process.execPath, [RUN_JS], {
+      env: isolatedEnv(tmpHome, {
         RAMCP_TOKEN: 'boot-check-token',
         RAMCP_PORT: String(18765 + Math.floor(Math.random() * 1000)), // never collide with real gateways
-      },
+        RAMCP_HOST: '127.0.0.1',
+      }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';

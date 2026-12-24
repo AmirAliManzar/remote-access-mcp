@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { configPathForHome, isolatedEnv } from './helpers.js';
 
 // CLI tests run against a temp HOME so they never touch real config.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,7 @@ function cli(args: string[]): { code: number; out: string } {
   try {
     const out = execFileSync('node', [CLI, ...args], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: tmpHome, RAMCP_TOKEN: '', DANA_AUTH_TOKEN: '' },
+      env: isolatedEnv(tmpHome, { RAMCP_TOKEN: '', DANA_AUTH_TOKEN: '' }),
     });
     return { code: 0, out };
   } catch (e: any) {
@@ -39,12 +40,15 @@ describe('cli', () => {
     const r = cli(['version']);
     expect(r.code).toBe(0);
     expect(r.out.trim()).toMatch(/^\d+\.\d+\.\d+$/);
+    const flag = cli(['--version']);
+    expect(flag.code).toBe(0);
+    expect(flag.out.trim()).toBe(r.out.trim());
   });
 
   it('init creates config + token, second init is a no-op', () => {
     const r1 = cli(['init']);
     expect(r1.code).toBe(0);
-    const cfgPath = path.join(tmpHome, '.config', 'remote-access-mcp', 'config.json');
+    const cfgPath = configPathForHome(tmpHome);
     expect(fs.existsSync(cfgPath)).toBe(true);
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     expect(Array.isArray(cfg.tokens)).toBe(true);
@@ -93,13 +97,16 @@ describe('cli', () => {
 
   it('policy allow/deny persist to config', () => {
     cli(['init']);
-    cli(['policy', 'allow', '/tmp']);
-    cli(['policy', 'deny', '/tmp/private']);
+    const allowedDir = path.join(tmpHome, 'allowed');
+    fs.mkdirSync(allowedDir, { recursive: true });
+    const realAllowed = fs.realpathSync(allowedDir);
+    cli(['policy', 'allow', allowedDir]);
+    cli(['policy', 'deny', path.join(allowedDir, 'private')]);
     const show = cli(['policy']);
     expect(show.out).toContain('allowed');
-    expect(show.out).toContain('/tmp');
+    expect(show.out).toContain(realAllowed);
     expect(show.out).toContain('denied');
-    expect(show.out).toContain('/tmp/private');
+    expect(show.out.toLowerCase()).toContain(path.join(realAllowed, 'private').toLowerCase());
   });
 
   it('policy readonly toggles global switch', () => {
@@ -114,12 +121,48 @@ describe('cli', () => {
 
   it('url prints connector URL with public host', () => {
     cli(['init']);
-    const cfgPath = path.join(tmpHome, '.config', 'remote-access-mcp', 'config.json');
+    const cfgPath = configPathForHome(tmpHome);
     const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     cfg.public_host = 'mcp.example.com';
     fs.writeFileSync(cfgPath, JSON.stringify(cfg));
     const r = cli(['url']);
     expect(r.out).toContain('https://mcp.example.com/');
     expect(r.out).toContain('/mcp');
+  });
+
+  it('validates tunnel provider, --stable conflicts, and Tailscale port before starting a gateway', () => {
+    const unknown = cli(['tunnel', '--provider', 'not-a-provider']);
+    expect(unknown.code).toBe(1);
+    expect(unknown.out).toContain('Unknown tunnel provider "not-a-provider"');
+    expect(unknown.out).toContain('tailscale-serve');
+
+    const conflict = cli(['tunnel', '--stable', '--provider', 'cloudflare']);
+    expect(conflict.code).toBe(1);
+    expect(conflict.out).toContain('--stable is an alias for --provider tailscale');
+
+    const badPort = cli(['tunnel', '--stable', '--tailscale-port', '99999']);
+    expect(badPort.code).toBe(1);
+    expect(badPort.out).toContain('Invalid --tailscale-port');
+  });
+
+  it('documents stable Tailscale tunnel modes in help', () => {
+    const r = cli(['--help']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('tailscale-serve');
+    expect(r.out).toContain('--stable = --provider tailscale');
+    expect(r.out).toContain('--tailscale-port P');
+  });
+
+  it.skipIf(process.platform !== 'darwin')('macOS service install --dry-run passes stable Tailscale flags into launchd and writes nothing', () => {
+    cli(['init']);
+    const r = cli(['service', 'install', '--dry-run', '--tunnel', '--stable', '--tailscale-port', '8443']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('<key>ProgramArguments</key>');
+    expect(r.out).toContain('<string>--tunnel</string>');
+    expect(r.out).toContain('<string>--provider</string>');
+    expect(r.out).toContain('<string>tailscale</string>');
+    expect(r.out).toContain('<string>--tailscale-port</string>');
+    expect(r.out).toContain('<string>8443</string>');
+    expect(fs.existsSync(path.join(tmpHome, 'Library', 'LaunchAgents', 'ir.amiralimanzar.ramcp.plist'))).toBe(false);
   });
 });

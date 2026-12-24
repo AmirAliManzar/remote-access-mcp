@@ -3,7 +3,8 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { assertToolPermitted } from '../core/policy.js';
-import { isWindows, isMac, which, shellCommand, childEnv } from '../core/platform.js';
+import { isWindows, isMac, which } from '../core/platform.js';
+import { executeShell } from '../core/shell.js';
 import type { ToolContext } from '../core/context.js';
 
 const exec = promisify(execFile);
@@ -32,8 +33,7 @@ export function registerServiceTools(server: McpServer, ctx: ToolContext): void 
       try {
         if (isWindows()) {
           const safe = unit.replace(/'/g, '');
-          const { file, args } = shellCommand(`Get-Service -Name '${safe}' | Select-Object Status,Name,DisplayName,StartType | Format-List | Out-String`);
-          const { stdout } = await exec(file, args, { env: childEnv(), windowsHide: true });
+          const { stdout } = await executeShell(`Get-Service -Name '${safe}' | Select-Object Status,Name,DisplayName,StartType | Format-List | Out-String`);
           return { content: [{ type: 'text', text: stdout.trim() || '(not found)' }] };
         }
         if (which('systemctl')) {
@@ -70,8 +70,7 @@ export function registerServiceTools(server: McpServer, ctx: ToolContext): void 
         if (isWindows()) {
           const verb = action === 'reload' ? 'Restart' : action.charAt(0).toUpperCase() + action.slice(1);
           const safe = unit.replace(/'/g, '');
-          const { file, args } = shellCommand(`${verb}-Service -Name '${safe}' -ErrorAction Stop; Get-Service -Name '${safe}' | Select-Object Status,Name | Format-List | Out-String`);
-          const { stdout } = await exec(file, args, { env: childEnv(), windowsHide: true });
+          const { stdout } = await executeShell(`${verb}-Service -Name '${safe}' -ErrorAction Stop; Get-Service -Name '${safe}' | Select-Object Status,Name | Format-List | Out-String`);
           return { content: [{ type: 'text', text: `${unit} ${action}: ok\n${stdout}`.slice(0, MAX) }] };
         }
         if (which('systemctl')) {

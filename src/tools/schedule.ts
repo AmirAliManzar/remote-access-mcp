@@ -1,21 +1,18 @@
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { assertToolPermitted } from '../core/policy.js';
-import { dataDir, shellCommand, childEnv } from '../core/platform.js';
+import { dataDir } from '../core/platform.js';
+import { SHELL_NAMES, resolveShell, type ShellName } from '../core/shell.js';
 import type { ToolContext } from '../core/context.js';
-
-const exec = promisify(execFile);
 
 // Scheduled tasks live in config dir as JSON; executed by a lightweight
 // in-process ticker (checked every 30s). Survives restarts (file-backed),
 // one-shot or recurring. Deliberately NOT cron/systemd — we keep everything
 // inside the gateway's permission model and audit trail.
 
-interface ScheduledTask {
+export interface ScheduledTask {
   id: string;
   command: string;
   run_at?: string;       // ISO — one-shot
@@ -24,6 +21,7 @@ interface ScheduledTask {
   next_run?: string;
   enabled: boolean;
   created: string;
+  shell?: ShellName;
 }
 
 function tasksPath(): string {
@@ -73,11 +71,12 @@ export function registerScheduleTools(server: McpServer, ctx: ToolContext): void
       description: 'Schedule a shell command: one-shot at an ISO time, or recurring every N seconds. Shell must be enabled.',
       inputSchema: {
         command: z.string().describe('Shell command to run'),
+        shell: z.enum(SHELL_NAMES).optional().default('auto').describe('Shell to execute with; defaults to auto'),
         run_at: z.string().optional().describe('ISO datetime for one-shot execution'),
         every_seconds: z.number().optional().describe('Recur every N seconds (min 60)'),
       },
     },
-    async ({ command, run_at, every_seconds }) => {
+    async ({ command, run_at, every_seconds, shell }) => {
       assertToolPermitted({ tool: 'schedule_command', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
       if (!ctx.token.shell_enabled) {
         return { content: [{ type: 'text', text: 'Shell is disabled for this token — scheduling refused.' }], isError: true };
@@ -88,6 +87,8 @@ export function registerScheduleTools(server: McpServer, ctx: ToolContext): void
       if (every_seconds && every_seconds < 60) {
         return { content: [{ type: 'text', text: 'Recurring tasks must be >= 60s apart.' }], isError: true };
       }
+      try { resolveShell(shell); }
+      catch (e: any) { return { content: [{ type: 'text', text: e?.message || String(e) }], isError: true }; }
       const tasks = loadTasks();
       const t: ScheduledTask = {
         id: Math.random().toString(36).slice(2, 10),
@@ -97,6 +98,7 @@ export function registerScheduleTools(server: McpServer, ctx: ToolContext): void
         next_run: run_at,
         enabled: true,
         created: new Date().toISOString(),
+        shell,
       };
       tasks.push(t);
       saveTasks(tasks);

@@ -3,7 +3,8 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { assertToolPermitted } from '../core/policy.js';
-import { isWindows, isMac, which, shellCommand, childEnv } from '../core/platform.js';
+import { isWindows, isMac, which } from '../core/platform.js';
+import { executeShell } from '../core/shell.js';
 import type { ToolContext } from '../core/context.js';
 
 const exec = promisify(execFile);
@@ -40,8 +41,7 @@ export function registerPackageTools(server: McpServer, ctx: ToolContext): void 
         } else if (mgr === 'brew') {
           ({ stdout } = await exec('brew', ['list', '--versions']));
         } else if (mgr === 'winget') {
-          const { file, args } = shellCommand('winget list');
-          ({ stdout } = await exec(file, args, { env: childEnv(), windowsHide: true, maxBuffer: 8 * 1024 * 1024 }));
+          ({ stdout } = await executeShell('winget list', { maxBuffer: 8 * 1024 * 1024 }));
         } else if (mgr === 'choco') {
           ({ stdout } = await exec('choco', ['list', '--local-only']));
         } else {

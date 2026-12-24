@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { configPathForHome, isolatedEnv } from './helpers.js';
 
 // CLI tests run against a temp HOME so they never touch real config.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,7 +19,7 @@ function cli(args: string[]): { code: number; out: string } {
   try {
     const out = execFileSync('node', [CLI, ...args], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: tmpHome, RAMCP_TOKEN: '', DANA_AUTH_TOKEN: '' },
+      env: isolatedEnv(tmpHome, { RAMCP_TOKEN: '', DANA_AUTH_TOKEN: '' }),
     });
     return { code: 0, out };
   } catch (e: any) {
@@ -27,7 +28,7 @@ function cli(args: string[]): { code: number; out: string } {
 }
 
 function cfg(): any {
-  return JSON.parse(fs.readFileSync(path.join(tmpHome, '.config', 'remote-access-mcp', 'config.json'), 'utf8'));
+  return JSON.parse(fs.readFileSync(configPathForHome(tmpHome), 'utf8'));
 }
 
 describe('cli: webhook', () => {
@@ -70,10 +71,10 @@ describe('cli: config export/import', () => {
     const snapshot = JSON.parse(fs.readFileSync(exportFile, 'utf8'));
     expect(snapshot.tokens).toHaveLength(2);
     expect(snapshot.webhooks).toHaveLength(1);
-    expect(fs.statSync(exportFile).mode & 0o777).toBe(0o600); // tight perms
+    if (process.platform !== 'win32') expect(fs.statSync(exportFile).mode & 0o777).toBe(0o600); // tight perms
 
     // wipe and restore
-    fs.rmSync(path.join(tmpHome, '.config', 'remote-access-mcp', 'config.json'));
+    fs.rmSync(configPathForHome(tmpHome));
     const imp = cli(['config', 'import', exportFile]);
     expect(imp.code).toBe(0);
     const restored = cfg();

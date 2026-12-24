@@ -7,9 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { loadLiveConfig } from '../core/config.js';
 import { buildApp } from './app.js';
 import { startScheduler } from '../tools/schedule.js';
-import { shellCommand, childEnv, platformLabel, writeRuntimeState, clearRuntimeState, dataDir } from '../core/platform.js';
+import { platformLabel, writeRuntimeState, clearRuntimeState, dataDir } from '../core/platform.js';
+import { executeShell } from '../core/shell.js';
 import { type TunnelHandle } from '../core/tunnel.js';
 import { startTunnelProvider, startTunnelAuto, verifyTunnelHealth, TUNNEL_PROVIDERS, type TunnelProviderName } from '../core/tunnel-providers.js';
+import { isStableTunnelProvider, isTunnelProviderName } from '../core/tunnel-types.js';
 import { jobManager } from '../core/jobs.js';
 import { allowDirectPort, chooseDirectPort, denyDirectPort, getPublicIPv4 } from '../core/direct-http.js';
 import { AuditLog } from '../core/audit.js';
@@ -20,14 +22,21 @@ const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
 
 export function getTunnelRecoveryOrder(failedProvider?: TunnelProviderName, preferred?: TunnelProviderName): TunnelProviderName[] {
+  // Stable providers are reconciled in place and must never rotate to a
+  // random hostname. This branch is also useful documentation of that policy.
+  if (failedProvider && isStableTunnelProvider(failedProvider)) return [failedProvider];
   if (!failedProvider) {
     return preferred
       ? [preferred, ...TUNNEL_PROVIDERS.filter((p) => p !== preferred)]
       : [...TUNNEL_PROVIDERS];
   }
   if (!TUNNEL_PROVIDERS.includes(failedProvider)) return [...TUNNEL_PROVIDERS];
-  const baseOrder = preferred
-    ? [preferred, ...TUNNEL_PROVIDERS.filter((provider) => provider !== preferred)]
+  // Recovery after an ephemeral provider fails only rotates among ephemeral
+  // providers. A stable preference is considered at startup, not as a way to
+  // silently change URLs after an outage.
+  const ephemeralPreferred = preferred && !isStableTunnelProvider(preferred) ? preferred : undefined;
+  const baseOrder = ephemeralPreferred
+    ? [ephemeralPreferred, ...TUNNEL_PROVIDERS.filter((provider) => provider !== ephemeralPreferred)]
     : [...TUNNEL_PROVIDERS];
   return [
     ...baseOrder.filter((provider) => provider !== failedProvider),
@@ -44,6 +53,7 @@ export async function runServer(opts: {
   direct?: boolean;
   directPort?: number;
   debug?: boolean;
+  tailscaleHttpsPort?: number;
 } = {}): Promise<void> {
   const cfg = loadLiveConfig();
   if (!cfg.tokens.length) {
@@ -59,9 +69,9 @@ export async function runServer(opts: {
   // Scheduled-task ticker: runs commands with the platform's shell.
   const scheduler = startScheduler(async (task) => {
     console.log(`[scheduler] ${task.id}: ${task.command}`);
-    const { file, args } = shellCommand(task.command);
     try {
-      await exec(file, args, { timeout: 300_000, env: childEnv(), windowsHide: true });
+      const result = await executeShell(task.command, { shell: task.shell || 'auto', timeoutMs: 300_000 });
+      if (result.exitCode !== 0) throw new Error(`exit code ${result.exitCode ?? 'null'}${result.stderr ? `: ${result.stderr.slice(-500)}` : ''}`);
     } catch (e: any) {
       console.error(`[scheduler] ${task.id} failed:`, e.message);
     }
@@ -101,22 +111,37 @@ export async function runServer(opts: {
   const wantDirect = opts.direct === true || cfg.direct_http?.enabled === true;
   if (wantTunnel) {
     try {
-      const preferred = cfg.tunnel?.preferred_provider;
-      const configured = opts.tunnelProvider || cfg.tunnel?.provider || 'cloudflare';
+      const preferredRaw = cfg.tunnel?.preferred_provider;
+      const preferred = preferredRaw && isTunnelProviderName(preferredRaw) ? preferredRaw : undefined;
+      const configProvider = cfg.tunnel?.provider;
+      const configured = opts.tunnelProvider
+        || (configProvider === 'auto' || (configProvider && isTunnelProviderName(configProvider)) ? configProvider : 'cloudflare');
       const provider = configured === 'auto' && preferred ? preferred : configured;
       console.log(`[tunnel] provider: ${provider}${configured === 'auto' && preferred ? ' (preferred)' : ''}`);
+      const tunnelOptions = {
+        port, host, expectedVersion: PKG.version, debug: opts.debug,
+        tailscaleHttpsPort: opts.tailscaleHttpsPort,
+        log: (m: string) => console.log(`[tunnel] ${m}`),
+      };
       tunnel = configured === 'auto'
-        ? await startTunnelAuto({ port, host, expectedVersion: PKG.version, debug: opts.debug, log: (m) => console.log(`[tunnel] ${m}`) }, preferred)
-        : await startTunnelProvider(provider as TunnelProviderName, { port, host, expectedVersion: PKG.version, debug: opts.debug, log: (m) => console.log(`[tunnel] ${m}`) });
-      cfg.tunnel = { ...(cfg.tunnel || { provider: configured as any, auto_start: false }), preferred_provider: tunnel.provider as any, last_url: tunnel.url };
+        ? await startTunnelAuto(tunnelOptions, preferred)
+        : await startTunnelProvider(provider as TunnelProviderName, tunnelOptions);
+      cfg.tunnel = {
+        ...(cfg.tunnel || { provider: 'cloudflare' as const, auto_start: false }),
+        provider: configured as TunnelProviderName | 'auto',
+        preferred_provider: tunnel.provider as TunnelProviderName,
+        last_url: tunnel.url,
+      };
       try { const { saveConfig } = await import('../core/config.js'); saveConfig(cfg); } catch { /* runtime link persistence is best effort */ }
       writeRuntimeState({ pid: process.pid, tunnel_url: tunnel.url, tunnel_provider: tunnel.provider, host, port, started: new Date().toISOString() });
       console.log(`\npublic URL: ${tunnel.url}${cfg.mcp_path}`);
       console.log(`connector:  ${tunnel.url}/${cfg.tokens[0].token}${cfg.mcp_path}`);
 
-      console.log(`[tunnel] verified: public endpoint reaches Remote Access MCP v${PKG.version}.`);
+      console.log(`[tunnel] verified: ${tunnel.provider === 'tailscale-serve' ? 'tailnet' : 'public'} endpoint reaches Remote Access MCP v${PKG.version}.`);
 
-      console.log(`\n(tunnel health is monitored; keep this process running — the URL dies when it exits)`);
+      console.log(tunnel.stable
+        ? '\n(stable address: reconnects keep this URL; the temporary mapping is removed on clean shutdown)'
+        : '\n(tunnel health is monitored; keep this process running — the URL dies when it exits)');
     } catch (e: any) {
       tunnelFailed = true;
       console.error(`[tunnel] failed: ${e.message}`);
@@ -136,13 +161,14 @@ export async function runServer(opts: {
   let monitoredProvider: TunnelProviderName | undefined = tunnel?.provider as TunnelProviderName | undefined;
   if (tunnel) {
     let consecutiveFailures = 0;
+    let stableRetryAt = 0;
     // Providers can report a URL and then lose the reverse session moments
     // later. Detect both process death and public health failure quickly.
     tunnelMonitor = setInterval(async () => {
       if (tunnelRecovering || shuttingDown) return;
       let health: Awaited<ReturnType<typeof verifyTunnelHealth>> | null = null;
       if (tunnel) {
-        if (tunnel.child.exitCode !== null || tunnel.child.killed) {
+        if (tunnel.child && (tunnel.child.exitCode !== null || tunnel.child.killed)) {
           consecutiveFailures = 2;
           console.error(`[tunnel] provider process exited (${tunnel.provider})`);
         } else {
@@ -163,6 +189,28 @@ export async function runServer(opts: {
       // cannot start a second recovery while this one is waiting for the
       // localhost.run supervisor or another provider.
       tunnelRecovering = true;
+
+      // Stable tunnels never rotate to another provider: their entire value is
+      // that the URL survives reconnects. Tailscale owns reconnection; we
+      // periodically reconcile Serve/Funnel config without churning it on
+      // every failed probe.
+      if (tunnel && (tunnel.stable || isStableTunnelProvider(tunnel.provider))) {
+        const stable = tunnel;
+        if (Date.now() >= stableRetryAt) {
+          console.error(`[tunnel] ${stable.provider} endpoint is temporarily unhealthy; keeping stable URL ${stable.url}`);
+          try {
+            if (stable.recover) await stable.recover();
+            stableRetryAt = Date.now() + 10_000;
+            writeRuntimeState({ pid: process.pid, tunnel_url: stable.url, tunnel_provider: stable.provider, host, port, started: new Date().toISOString() });
+            console.log(`[tunnel] stable provider reconciled; endpoint remains ${stable.url}${cfg.mcp_path}`);
+          } catch (e: any) {
+            stableRetryAt = Date.now() + 10_000;
+            console.error(`[tunnel] stable recovery pending (${e?.message || e}); URL preserved: ${stable.url}`);
+          }
+        }
+        tunnelRecovering = false;
+        return;
+      }
 
       if (tunnel?.provider === 'localhostrun' && process.platform === 'win32') {
         const reconnectUrl = tunnel.url;
@@ -190,14 +238,15 @@ export async function runServer(opts: {
       const failedProvider = (failedTunnel?.provider as TunnelProviderName | undefined) || monitoredProvider || cfg.tunnel?.preferred_provider as TunnelProviderName;
       if (!failedProvider) { tunnelRecovering = false; return; }
       console.log('[tunnel] attempting automatic recovery...');
-      try { failedTunnel?.stop(); } catch {}
+      try { await failedTunnel?.stop(); } catch {}
       tunnel = null;
 
       // Rotate away from the failed provider first. Do not let a preferred
       // provider pin Auto recovery to the same broken service.
       // Example: localhostrun fails -> pinggy -> nport -> cloudflare -> localhostrun.
       // Only retry the failed provider after every alternative was attempted.
-      const preferred = cfg.tunnel?.preferred_provider as TunnelProviderName | undefined;
+      const preferredRaw = cfg.tunnel?.preferred_provider as TunnelProviderName | undefined;
+      const preferred = preferredRaw && isTunnelProviderName(preferredRaw) && !isStableTunnelProvider(preferredRaw) ? preferredRaw : undefined;
       const order = getTunnelRecoveryOrder(failedProvider, preferred);
       console.log(`[tunnel] recovery order: ${order.join(' → ')}`);
       let recovered: TunnelHandle | null = null;
@@ -205,11 +254,11 @@ export async function runServer(opts: {
       for (const provider of order) {
         try {
           console.log(`[tunnel] reconnect: trying ${provider}...`);
-          const candidate = await startTunnelProvider(provider, { port, host, expectedVersion: PKG.version, debug: opts.debug, log: (m) => console.log(`[tunnel] ${m}`) });
+          const candidate = await startTunnelProvider(provider, { port, host, expectedVersion: PKG.version, debug: opts.debug, tailscaleHttpsPort: opts.tailscaleHttpsPort, log: (m) => console.log(`[tunnel] ${m}`) });
           const candidateHealth = await verifyTunnelHealth(candidate.url, PKG.version, 8000);
           if (!candidateHealth.healthy) {
             failures.push(`${provider}: ${candidateHealth.reason || 'health check failed'}`);
-            try { candidate.stop(); } catch {}
+            try { await candidate.stop(); } catch {}
             continue;
           }
           recovered = candidate;
@@ -271,13 +320,16 @@ export async function runServer(opts: {
     console.log(`tip: no public IP? run \`ramcp tunnel\` for an instant https URL.`);
   }
 
-  const shutdown = () => {
+  const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log('\nshutting down...');
     jobManager.shutdown();
     if (tunnelMonitor) clearInterval(tunnelMonitor);
-    tunnel?.stop();
+    // Release a ramcp-owned Tailscale Serve/Funnel mapping before exiting.
+    // A hung daemon must not stop the local gateway from closing.
+    try { await Promise.race([Promise.resolve(tunnel?.stop()), new Promise((resolve) => setTimeout(resolve, 5_000))]); }
+    catch { /* best-effort cleanup; stale mapping is handled on next start */ }
     if (directPort) void denyDirectPort(directPort);
     directServer?.close();
     clearRuntimeState();

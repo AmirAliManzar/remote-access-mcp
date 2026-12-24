@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { dataDir, childEnv, shellCommand } from './platform.js';
+import { dataDir } from './platform.js';
+import { buildShellInvocation, childEnv, resolveShell, terminateShellProcess, type ShellName } from './shell.js';
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timed_out';
 export interface JobRecord {
   id: string; command: string; cwd?: string; status: JobStatus; created: string; started?: string; finished?: string;
-  exitCode?: number | null; signal?: string | null; output: string; truncated: boolean; error?: string; tokenId: string; timeoutMs: number; attempts: number; maxAttempts: number; ownerId?: string; ownerPid?: number;
+  exitCode?: number | null; signal?: string | null; output: string; truncated: boolean; error?: string; tokenId: string; timeoutMs: number; attempts: number; maxAttempts: number; ownerId?: string; ownerPid?: number; shell?: ShellName;
 }
 
 const MAX_OUTPUT = 200_000;
@@ -82,8 +83,10 @@ export class JobManager {
     this.persist();
     this.pump();
   }
-  create(command: string, tokenId: string, cwd?: string, timeoutMs = 600_000, maxAttempts = 1): JobRecord {
-    const j: JobRecord = { id: randomUUID(), command, cwd, status: 'queued', created: new Date().toISOString(), output: '', truncated: false, tokenId, timeoutMs: Math.min(Math.max(1000, timeoutMs), 600_000), attempts: 0, maxAttempts: Math.min(Math.max(1, maxAttempts), 5), ownerId: this.workerId, ownerPid: process.pid };
+  create(command: string, tokenId: string, cwd?: string, timeoutMs = 600_000, maxAttempts = 1, shell: ShellName = 'auto'): JobRecord {
+    // Fail before queueing when the requested shell is unavailable.
+    resolveShell(shell);
+    const j: JobRecord = { id: randomUUID(), command, cwd, shell, status: 'queued', created: new Date().toISOString(), output: '', truncated: false, tokenId, timeoutMs: Math.min(Math.max(1000, timeoutMs), 600_000), attempts: 0, maxAttempts: Math.min(Math.max(1, maxAttempts), 5), ownerId: this.workerId, ownerPid: process.pid };
     this.jobs.set(j.id, j); this.queue.push(j.id); this.markDirty(j.id); this.persist(); this.pump(); return j;
   }
   get(id: string, tokenId?: string): JobRecord | undefined { this.refresh(); const j = this.jobs.get(id); return j && (!tokenId || j.tokenId === tokenId) ? { ...j } : undefined; }
@@ -92,21 +95,27 @@ export class JobManager {
     const j = this.jobs.get(id); if (!j || j.tokenId !== tokenId) return false;
     if (j.status === 'queued') { j.status = 'cancelled'; j.finished = new Date().toISOString(); this.queue = this.queue.filter(x => x !== id); this.markDirty(id); this.persist(); return true; }
     const child = (j as any).__child as ReturnType<typeof spawn> | undefined;
-    if (child && j.status === 'running') child.kill('SIGTERM'); else return false;
+    if (child && j.status === 'running') terminateShellProcess(child); else return false;
     return true;
   }
-  shutdown(): void { for (const j of this.jobs.values()) { const child = (j as any).__child; if (child) child.kill('SIGTERM'); } }
+  shutdown(): void { for (const j of this.jobs.values()) { const child = (j as any).__child; if (child) terminateShellProcess(child); } }
   private pump(): void {
     while (this.running < this.maxWorkers && this.queue.length) {
       const id = this.queue.shift()!; const j = this.jobs.get(id); if (!j || j.status !== 'queued') continue;
       this.running++; j.status = 'running'; j.started = new Date().toISOString(); j.ownerId = this.workerId; j.ownerPid = process.pid; this.markDirty(id); this.persist();
-      const { file, args } = shellCommand(j.command);
+      const invocation = buildShellInvocation(resolveShell(j.shell || 'auto'), j.command);
       j.attempts++;
       this.markDirty(j.id);
       this.persist();
-      const child = spawn(file, args, { cwd: j.cwd || undefined, env: childEnv(), windowsHide: true });
+      const child = spawn(invocation.file, invocation.args, {
+        cwd: j.cwd || undefined,
+        env: childEnv(),
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
+        detached: process.platform !== 'win32',
+      });
       (j as any).__child = child;
-      const timer = setTimeout(() => { (j as any).__timedOut = true; child.kill('SIGTERM'); }, j.timeoutMs);
+      const timer = setTimeout(() => { (j as any).__timedOut = true; terminateShellProcess(child); }, j.timeoutMs);
       const append = (chunk: Buffer | string) => { if (j.output.length >= MAX_OUTPUT) { j.truncated = true; return; } const s = String(chunk); const room = MAX_OUTPUT - j.output.length; j.output += s.slice(0, room); if (s.length > room) j.truncated = true; this.markDirty(j.id); this.persist(); };
       child.stdout.on('data', append); child.stderr.on('data', x => append(`\n--- stderr ---\n${x}`));
       child.on('error', e => { j.error = e.message; this.markDirty(j.id); this.persist(); });

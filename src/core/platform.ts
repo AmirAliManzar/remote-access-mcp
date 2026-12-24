@@ -16,28 +16,6 @@ export const isWindows = () => platform() === 'win32';
 export const isMac = () => platform() === 'darwin';
 export const isLinux = () => platform() === 'linux';
 
-/**
- * The shell used by run_command.
- * Windows: PowerShell when available (better quoting, UTF-8), else cmd.exe.
- * POSIX: bash when available, else sh.
- */
-export function shellCommand(command: string): { file: string; args: string[] } {
-  if (isWindows()) {
-    if (which('pwsh')) return { file: 'pwsh', args: ['-NoLogo', '-NonInteractive', '-Command', command] };
-    if (which('powershell')) return { file: 'powershell', args: ['-NoLogo', '-NonInteractive', '-Command', command] };
-    return { file: 'cmd.exe', args: ['/d', '/s', '/c', command] };
-  }
-  if (which('bash')) return { file: 'bash', args: ['-lc', command] };
-  return { file: 'sh', args: ['-c', command] };
-}
-
-/** Env that keeps child output plain and UTF-8 across platforms. */
-export function childEnv(): NodeJS.ProcessEnv {
-  return isWindows()
-    ? { ...process.env, TERM: 'dumb' }
-    : { ...process.env, TERM: 'dumb', LANG: process.env.LANG || 'C.UTF-8' };
-}
-
 const whichCache = new Map<string, string | null>();
 
 /** Locate an executable on PATH. Cached. Cross-platform (where.exe / which). */

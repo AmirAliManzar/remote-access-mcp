@@ -4,9 +4,10 @@ import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { dataDirForHome, isolatedEnv } from './helpers.js';
 
 const home = fsSync.mkdtempSync(path.join(os.tmpdir(), 'ramcp-changes-home-'));
-process.env.XDG_CONFIG_HOME = path.join(home, '.config');
+Object.assign(process.env, isolatedEnv(home));
 
 const { captureChange, rollbackChangeSet } = await import('../src/tools/changes.js');
 
@@ -16,7 +17,7 @@ const ctx: any = { token, readOnly: false, cfg: {}, persist() {}, audit() {} };
 async function openChangeSet(): Promise<string> {
   const { randomBytes } = await import('node:crypto');
   const id = randomBytes(6).toString('hex');
-  const store = path.join(process.env.XDG_CONFIG_HOME!, 'remote-access-mcp', 'change-sets.json');
+  const store = path.join(dataDirForHome(home), 'change-sets.json');
   const now = new Date().toISOString();
   await fs.mkdir(path.dirname(store), { recursive: true });
   const rows = JSON.parse((await fs.readFile(store, 'utf8').catch(() => '[]')));

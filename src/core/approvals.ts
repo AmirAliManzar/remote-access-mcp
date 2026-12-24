@@ -8,6 +8,8 @@ export interface Approval {
   tokenId: string;
   command: string;
   cwd?: string;
+  /** Shell requested for the command. Older records without this field mean "auto". */
+  shell?: string;
   created: string;
   decided?: string;
   decidedBy?: string;
@@ -65,9 +67,9 @@ function saveUnlocked(rows: Approval[]): void {
 }
 
 
-export function requestApproval(tokenId: string, command: string, cwd?: string): Approval {
+export function requestApproval(tokenId: string, command: string, cwd?: string, shell = 'auto'): Approval {
   const approval: Approval = {
-    id: crypto.randomUUID().slice(0, 12), tokenId, command, cwd,
+    id: crypto.randomUUID().slice(0, 12), tokenId, command, cwd, shell,
     created: new Date().toISOString(), status: 'pending',
   };
   withStoreLock(() => {
@@ -102,14 +104,14 @@ export function decideApproval(id: string, tokenId: string | undefined, approved
   });
 }
 
-/** Atomically consume an approval. The approval is bound to the exact command and cwd. */
-export function consumeApproval(id: string, tokenId: string, command: string, cwd?: string): Approval | undefined {
+/** Atomically consume an approval. The approval is bound to the exact command, cwd and shell. */
+export function consumeApproval(id: string, tokenId: string, command: string, cwd?: string, shell = 'auto'): Approval | undefined {
   return withStoreLock(() => {
     const rows = load();
     const index = rows.findIndex(a => a.id === id && a.tokenId === tokenId);
     if (index < 0) return undefined;
     const current = rows[index];
-    if (current.status !== 'approved' || current.command !== command || current.cwd !== cwd) return undefined;
+    if (current.status !== 'approved' || current.command !== command || current.cwd !== cwd || (current.shell || 'auto') !== shell) return undefined;
     const updated: Approval = { ...current, status: 'consumed', consumed: new Date().toISOString() };
     rows[index] = updated;
     saveUnlocked(rows);

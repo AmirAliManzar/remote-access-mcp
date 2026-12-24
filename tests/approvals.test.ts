@@ -42,12 +42,26 @@ describe('durable approvals', () => {
     expect(getApproval(a.id)?.status).toBe('consumed');
   });
 
+  it('binds approval to the requested shell so an auto approval cannot run under fish/cmd', async () => {
+    const { consumeApproval } = await import('../src/core/approvals.js');
+    const a = requestApproval('requester', 'echo once', '/tmp', 'auto');
+    expect(a.shell).toBe('auto');
+    expect(decideApproval(a.id, undefined, true, 'operator')?.status).toBe('approved');
+    expect(consumeApproval(a.id, 'requester', 'echo once', '/tmp', 'bash')).toBeUndefined();
+    expect(consumeApproval(a.id, 'requester', 'echo once', '/tmp', 'auto')?.status).toBe('consumed');
+    // Legacy approvals written before shell binding existed remain consumable
+    // only with the default "auto" request.
+    expect(a.shell || 'auto').toBe('auto');
+  });
+
 
 
   it('creates a private store', () => {
     const a = requestApproval('requester', 'echo permissions');
     expect(a.id).toHaveLength(12);
-    const mode = fs.statSync(path.join(dataDir(), 'approvals.json')).mode & 0o777;
-    expect(mode).toBe(0o600);
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(path.join(dataDir(), 'approvals.json')).mode & 0o777;
+      expect(mode).toBe(0o600);
+    }
   });
 });

@@ -88,15 +88,15 @@ export function registerSecurityTools(server: McpServer, ctx: ToolContext): void
     },
     async () => {
       assertToolPermitted({ tool: 'port_scan_local', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
-      const { isWindows, shellCommand, childEnv, which } = await import('../core/platform.js');
+      const { isWindows, which } = await import('../core/platform.js');
+      const { executeShell } = await import('../core/shell.js');
       try {
         if (isWindows()) {
-          const { file, args } = shellCommand(
+          const { stdout } = await executeShell(
             'Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess,' +
             '@{n="Process";e={(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName}} | ' +
             'Sort-Object LocalPort | Format-Table -AutoSize | Out-String -Width 200'
           );
-          const { stdout } = await exec(file, args, { env: childEnv(), windowsHide: true });
           return { content: [{ type: 'text', text: stdout }] };
         }
         if (which('ss')) {
