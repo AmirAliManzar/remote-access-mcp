@@ -60,9 +60,16 @@ $NodeMirror = $NodeMirror.TrimEnd('/')
 function Get-NodeMajor {
   param([string]$NodeExe)
   try {
-    $value = & $NodeExe -p 'process.versions.node.split(".")[0]' 2>$null
-    if ($LASTEXITCODE -ne 0) { return 0 }
-    return [int]($value | Select-Object -First 1)
+    # Parse `node --version` rather than evaluating JavaScript with -p. Under
+    # Windows PowerShell 5.1 a native stderr record with ErrorActionPreference
+    # = Stop can turn a successful probe into a terminating error.
+    $ErrorActionPreference = 'Continue'
+    $value = & $NodeExe --version 2>$null
+    if (-not $value) { return 0 }
+    foreach ($line in @($value)) {
+      if ([string]$line -match '^v?(\d+)\.') { return [int]$Matches[1] }
+    }
+    return 0
   } catch { return 0 }
 }
 
@@ -140,7 +147,7 @@ if ($nodeMajor -ge 18) {
     if (-not (Test-Path $nodeExe) -or -not (Test-Path $npmExe)) { Fail "Unexpected Node.js archive layout under $nodeDir." }
     Add-ToProcessAndUserPath $nodeDir
     $nodeMajor = Get-NodeMajor $nodeExe
-    if ($nodeMajor -lt 18) { Fail 'The downloaded Node.js build did not run correctly on this machine.' }
+    if ($nodeMajor -lt 18) { Fail "The downloaded Node.js build at $nodeDir did not run correctly on this machine (detected major: $nodeMajor)." }
     Write-Ok "Installed Node.js $(& $nodeExe --version) to $nodeDir"
   } finally {
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
