@@ -87,12 +87,14 @@ It is designed for:
 
 ### Cross-platform
 
-The core gateway is designed for **Linux, macOS, and Windows** with Node.js 18+.
+The core gateway is designed for **Linux (glibc, including Debian/Ubuntu and their derivatives), macOS, and Windows** with Node.js 18+.
 
 - Linux → systemd when you want a persistent service
 - macOS → launchd when you want a persistent service
 - Windows → Scheduled Tasks when you want a persistent service
 - Any platform → foreground mode or supported tunnel/direct connection
+- **Shells** → `run_command`, background jobs and scheduled commands accept an optional `shell` parameter. `auto` prefers `bash → zsh → sh → dash → ksh → fish` on POSIX and `pwsh → powershell → cmd` on Windows. Explicit `bash`, `zsh`, `fish`, `sh`, `dash`, `ksh`, `pwsh`, `powershell` (Windows) and `cmd` (Windows) are supported when installed; an unavailable or unsupported shell is rejected instead of silently substituted.
+- **Unicode and process cleanup** → commands run without shell interpolation, return their real exit code and stderr, and timeouts terminate the whole process tree on Linux/macOS/Windows.
 
 ## Quick start
 
@@ -102,11 +104,20 @@ The core gateway is designed for **Linux, macOS, and Windows** with Node.js 18+.
 npm install -g remote-access-mcp
 ```
 
-Or on Ubuntu/Debian:
+Or use the installer for Linux and macOS (it installs Node.js 22 LTS with checksum verification if Node.js 18+ is missing, and falls back to a per-user npm prefix when needed):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.sh | bash
 ```
+
+On Windows (Windows PowerShell 5.1 or PowerShell 7):
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.ps1 -OutFile install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The Windows installer downloads the official Node.js zip into your user profile when Node.js 18+ is absent, verifies its SHA-256, and does not require administrator rights. It never starts or exposes the gateway by itself.
 
 ### 2. Initialize
 
@@ -159,13 +170,21 @@ to print the connector URL for the current runtime.
 
 ## Laptop / desktop: no domain required
 
-You do not need to buy a domain or configure port forwarding just to experiment.
+For a **stable address that stays the same across restarts**, use Tailscale Funnel:
+
+```bash
+ramcp tunnel --stable
+```
+
+This prints `https://<machine>.<tailnet>.ts.net/<token>/mcp`. The name belongs to your Tailscale tailnet and survives reconnects; a managed mapping is removed on clean exit and the same name is reused on the next run. It requires Tailscale on the machine, enabled HTTPS certificates and Funnel permission for the node. See [Stable HTTPS URL with Tailscale](docs/stable-url-tailscale.md) — including privacy-preserving `tailscale-serve`, service setup, security behavior, and Iran/unstable-network caveats.
+
+For a quick ephemeral endpoint without a Tailscale account:
 
 ```bash
 ramcp tunnel
 ```
 
-Remote Access MCP can use a supported tunnel provider and print a public HTTPS endpoint. Auto mode remembers the last successful provider and prefers it on the next run.
+Auto mode uses the supported free tunnel providers (Cloudflare Quick Tunnel, Pinggy, localhost.run, NPort) and remembers the last successful provider. Their free hostnames can change whenever a tunnel is recreated; they are not equivalent to `--stable`.
 
 You can also use direct HTTP when appropriate:
 
@@ -175,7 +194,7 @@ ramcp tunnel --direct
 
 Direct mode chooses a high dynamic port rather than common service ports and performs availability/health checks before presenting the endpoint.
 
-> Free tunnel providers may assign a new hostname after a tunnel is recreated. A provider's free tier controls hostname persistence, not Remote Access MCP.
+Stable URL ≠ guaranteed uptime. If your machine cannot reach Tailscale or the Internet is down, requests fail until connectivity returns; the address does not change. Free tunnel providers may assign a new hostname after a tunnel is recreated.
 
 ## Server deployment
 
@@ -191,6 +210,7 @@ ramcp url
 ```
 
 The service setup is intended to keep the gateway local and put your chosen HTTPS edge/reverse proxy in front of it.
+For an automatic stable URL instead, run `sudo ramcp service install --tunnel --stable` (Linux) or `ramcp service install --tunnel --stable` on macOS/Windows.
 
 ## Agentic workflows
 
@@ -397,6 +417,8 @@ Contributions, bug reports, security reports, ideas, and real-world agent workfl
 ## Documentation
 
 - [Persian README](README.fa.md)
+- [Stable HTTPS URL with Tailscale](docs/stable-url-tailscale.md) · [نسخه فارسی](docs/stable-url-tailscale.fa.md)
+- [Roadmap](ROADMAP.md)
 - [Roadmap](ROADMAP.md)
 - [Security](SECURITY.md)
 - [Changelog](CHANGELOG.md)

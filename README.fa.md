@@ -76,24 +76,34 @@
 
 ## روی چه سیستم‌هایی؟
 
-هسته پروژه برای **Linux، macOS و Windows** با Node.js 18+ طراحی شده است.
+هسته پروژه برای **لینوکس (glibc؛ شامل Debian/Ubuntu و مشتقاتشان)، macOS و Windows** با Node.js 18+ طراحی شده است.
 
 - Linux → systemd برای سرویس دائمی
 - macOS → launchd برای سرویس دائمی
 - Windows → Scheduled Tasks برای سرویس دائمی
 - هر سیستم → اجرای مستقیم یا Tunnel/Direct HTTP بسته به شرایط
+- **Shellها** → ابزار `run_command` و Jobهای پس‌زمینه و دستورهای زمان‌بندی‌شده پارامتر اختیاری `shell` دارند. حالت `auto` در POSIX به ترتیب `bash → zsh → sh → dash → ksh → fish` و در ویندوز `pwsh → powershell → cmd` را انتخاب می‌کند. `bash`، `zsh`، `fish`، `sh`، `dash`، `ksh`، `pwsh` و همچنین `powershell` و `cmd` در ویندوز را می‌توان صریح انتخاب کرد. اگر Shell درخواستی نصب یا در آن سیستم پشتیبانی نشود، خطای واضح می‌دهد و بی‌صدا Shell دیگری را جایگزین نمی‌کند.
+- **یونیکد و خروجی واقعی** → دستورها بدون تفسیر اضافه توسط Shell میزبان اجرا می‌شوند، کد خروج واقعی و stderr را برمی‌گردانند و timeout کل درخت پردازه‌ها (از جمله فرزندان) را در لینوکس، مک و ویندوز متوقف می‌کند.
 
-### لپ‌تاپ و دسکتاپ بدون دامنه
+### لپ‌تاپ و دسکتاپ بدون دامنه: آدرس ثابت با Tailscale
 
-لازم نیست برای شروع دامنه بخری یا Port Forwarding انجام دهی:
+برای آدرسی که با هر بار اجرا یا قطع و وصل شدن عوض نشود، از **Tailscale Funnel** استفاده کن:
 
 ```bash
-npm install -g remote-access-mcp
-ramcp init
+ramcp tunnel --stable
+```
+
+خروجی به شکل `https://<machine>.<tailnet>.ts.net/<token>/mcp` است. نام دامنه متعلق به tailnet توست، بعد از reconnect همان می‌ماند، mapping مدیریت‌شده هنگام خروج تمیز برداشته می‌شود و اجرای بعدی همان نام را دوباره می‌دهد. این حالت به Tailscale روی همان دستگاه، فعال بودن HTTPS Certificates و اجازه Funnel برای آن دستگاه نیاز دارد. راهنمای کامل، حالت خصوصی `tailscale-serve`، اجرای دائمی، رفتار امنیتی و محدودیت‌های اینترنت ایران: [آدرس ثابت با Tailscale](docs/stable-url-tailscale.fa.md).
+
+برای لینک موقت و بدون حساب Tailscale:
+
+```bash
 ramcp tunnel
 ```
 
-Remote Access MCP می‌تواند از Tunnel Providerهای پشتیبانی‌شده استفاده کند و یک HTTPS endpoint عمومی در اختیارت بگذارد.
+حالت خودکار از Cloudflare Quick Tunnel، Pinggy، localhost.run و NPort استفاده می‌کند و آخرین provider موفق را به خاطر می‌سپارد؛ اما نام رایگان این سرویس‌ها ممکن است با هر بار ساخت مجدد tunnel عوض شود و با `--stable` یکی نیست.
+
+**ثابت بودن آدرس یعنی عوض نشدن نام، نه تضمین همیشه در دسترس بودن.** اگر اینترنت قطع باشد یا دستگاه به Tailscale نرسد، درخواست‌ها تا برگشت ارتباط خطا می‌دهند ولی آدرس تغییر نمی‌کند.
 
 ## شروع سریع
 
@@ -103,11 +113,20 @@ Remote Access MCP می‌تواند از Tunnel Providerهای پشتیبانی�
 npm install -g remote-access-mcp
 ```
 
-یا روی Ubuntu/Debian:
+یا روی لینوکس (Debian/Ubuntu و مشتقات glibc) و macOS با نصب‌کننده یک‌خطی زیر. اگر Node.js 18+ نباشد، نسخه رسمی Node.js 22 LTS را با بررسی SHA-256 نصب می‌کند و اگر دسترسی نوشتن به npm جهانی نباشد، بدون sudo در `~/.local` نصب می‌کند:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.sh | bash
 ```
+
+روی ویندوز (Windows PowerShell 5.1 یا PowerShell 7):
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.ps1 -OutFile install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+نصب‌کننده ویندوز در صورت نبود Node.js 18+، نسخه رسمی zip را داخل پروفایل کاربر دانلود و SHA-256 آن را بررسی می‌کند؛ به دسترسی Administrator نیاز ندارد و خودش Gateway را اجرا یا عمومی نمی‌کند.
 
 ### راه‌اندازی
 
@@ -330,6 +349,7 @@ Bug Report، Security Report، پیشنهاد، Pull Request و سناریوها
 ## مستندات
 
 - [README انگلیسی](README.md)
+- [آدرس ثابت با Tailscale (فارسی)](docs/stable-url-tailscale.fa.md) · [English](docs/stable-url-tailscale.md)
 - [Roadmap](ROADMAP.md)
 - [Security](SECURITY.md)
 - [Changelog](CHANGELOG.md)

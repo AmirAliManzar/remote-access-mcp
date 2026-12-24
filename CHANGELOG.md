@@ -1,3 +1,34 @@
+# Unreleased
+
+## Cross-platform shell runtime
+
+- Add an optional `shell` parameter to `run_command`, `run_background`, `run_parallel`, and `schedule_command`: `auto`, `bash`, `zsh`, `fish`, `sh`, `dash`, `ksh`, `pwsh`, `powershell`, and `cmd`.
+- `auto` prefers portable POSIX shells (`bash → zsh → sh → dash → ksh → fish`) on Linux/macOS and `pwsh → powershell → cmd` on Windows. Explicit choices are never silently substituted; unavailable or unsupported shells return an actionable error.
+- Run commands through native argv/stdin-safe invocations: POSIX login shells get their native flags, PowerShell uses UTF-16LE `-EncodedCommand` with UTF-8 output and exit-code preservation, and cmd.exe uses verbatim `/d /s /c` quoting with code page 65001 for Unicode.
+- Report real exit codes and stderr, reserve room for truncation markers, and terminate the whole process tree on timeout/cancel (process groups on POSIX, `taskkill /T /F` on Windows). Background jobs use the same shell selection and cleanup.
+- Bind shell approvals to the requested shell in addition to the exact command and working directory, preventing an approval for `auto` from executing under a different shell.
+- Expose `default_shell` and `available_shells` in `system_info`; `ramcp doctor` now reports detected shells.
+
+## Stable URL with Tailscale
+
+- Add `tailscale` (public Funnel) and `tailscale-serve` (private tailnet-only) tunnel providers. `ramcp tunnel --stable` is an alias for `--provider tailscale`.
+- Resolve the installed Tailscale CLI on Linux, macOS (including app-bundle path), and Windows; verify connection and `*.ts.net` DNS identity before exposing the local gateway.
+- Manage Serve/Funnel configuration without `tailscale funnel reset`: refuse conflicting services, preserve private/public visibility, reuse identical pre-existing mappings read-only, and record ownership of mappings ramcp creates.
+- Clean up only ramcp-owned mappings on graceful shutdown, adopt orphaned mappings after a crash, and roll back a newly installed mapping when public health verification fails.
+- Keep the stable URL during health failures: reconcile in place rather than rotating to random tunnel providers; auto/recovery rotation remains limited to ephemeral providers.
+- Support Tailscale HTTPS ports 443, 8443, and 10000 (Funnel), plus `--tailscale-port`; persist the selected provider and pass tunnel/provider flags through `service install`.
+- Add English and Persian operator guides covering setup, persistence, security, verification, and Iran/unstable-Internet limitations.
+
+## Installers, services, and tests
+
+- Rewrite the Unix installer for Linux (glibc/Debian-based) and macOS: use existing Node.js 18+, otherwise verify and install official Node.js LTS, and fall back to a per-user npm prefix without sudo.
+- Add a Windows PowerShell installer for Windows PowerShell 5.1 and PowerShell 7: per-user official Node.js zip with SHA-256 verification when needed, npm install with fallback prefix, and cmd/PowerShell next steps.
+- Support `ramcp --version` / `-v`, which the installers and scripts can use for verification.
+- Quote/escape service paths for systemd and launchd, XML-escape launchd paths, and avoid claiming a non-existent Windows task log file.
+- Make the existing test suite portable across Linux/macOS/Windows (OS-specific data directories, hermetic Windows env, permission assertions, cross-platform job command) and fix the runtime-state test to terminate its gateway instead of waiting for a 20-second timeout.
+- Add pure argv tests, real shell integration tests (syntax, UTF-8, quoting, cwd, exit code, timeout), MCP end-to-end `run_command` tests, and Tailscale fake-CLI lifecycle/conflict/cleanup/health tests.
+- Extend CI with Linux/macOS/Windows test jobs and real-shell coverage. Live Tailscale tailnet verification remains an operator step documented in the guide.
+
 # 4.6.12
 
 - Prevent overlapping tunnel recovery loops on the 3-second health monitor interval.

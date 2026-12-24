@@ -19,9 +19,16 @@ The token holder is **trusted** (that's you). The threats are:
 ## Layer 1 — Network
 
 - Binds `127.0.0.1` only. Nothing listens publicly but nginx/Cloudflare.
-- `ramcp tunnel` (laptops) publishes a temporary https URL via cloudflared;
-  the URL dies with the process, is tracked in pid-checked `runtime.json`,
-  and self-verifies reachability before promising anything.
+- Ephemeral `ramcp tunnel` providers publish a temporary HTTPS URL; the URL
+  dies with the process, is tracked in pid-checked `runtime.json`, and is
+  health-verified before it is reported. Failure never auto-enables direct
+  HTTP.
+- `ramcp tunnel --stable` uses Tailscale Funnel (public) or Serve (private).
+  Only mappings created by ramcp are removed on clean exit; an identical
+  pre-existing mapping is reused read-only, other handlers are never
+  overwritten, and `tailscale funnel reset` is never called. The ownership
+  marker lives in `dataDir()/tailscale/ownership.json`. A public URL remains
+  bearer-token protected; treat the token-bearing connector URL as a secret.
 
 ## Layer 2 — Authentication
 
@@ -116,6 +123,12 @@ on you.
 
 ## Approval security
 
-Approval records are durable and protected by a filesystem lock. A granted approval is cryptographically unrelated to the shell command, so the implementation binds the approval to the exact command and working directory and atomically marks it consumed before execution. This prevents approval replay and command substitution.
+Approval records are durable and protected by a filesystem lock. A granted approval is cryptographically unrelated to the shell command, so the implementation binds the approval to the exact command, working directory and requested shell, then atomically marks it consumed before execution. This prevents approval replay, command substitution, and switching an approved `auto` command to another shell's syntax.
+
+Shell commands run with the token's explicit shell choice or the documented
+`auto` order. Missing/unsupported shells fail closed. PowerShell uses encoded
+commands rather than interpolating into a host shell; cmd.exe receives a
+verbatim argv built without `shell:true`. Timeout/cancel terminates the process
+tree so orphaned children cannot keep pipes or work alive.
 
 Plugins are a trusted in-process extension mechanism. Entrypoints cannot escape their plugin directory, but JavaScript executed by an installed trusted plugin has the gateway process privileges; plugin installation is therefore an administrative trust boundary, not a sandbox.

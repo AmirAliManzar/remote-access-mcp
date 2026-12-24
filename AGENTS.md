@@ -12,6 +12,7 @@ Windsurf, etc.) working in this repository. Read it fully before touching code.
 | [`docs/ai/security-model.md`](docs/ai/security-model.md) | Auth, policy engine, guards, audit chain — read before security-adjacent changes |
 | [`docs/ai/transport-compatibility.md`](docs/ai/transport-compatibility.md) | The three MCP dialects we serve and why (hard-won lessons) |
 | [`docs/ai/decisions.md`](docs/ai/decisions.md) | Architecture Decision Records, including the fleet removal |
+| [`docs/stable-url-tailscale.md`](docs/stable-url-tailscale.md) | Stable Funnel/Serve URL, ownership rules, Iran/network caveats, live verification |
 
 ## What this project is
 
@@ -64,14 +65,20 @@ the machine: fs, shell, systemd, journalctl, apt/npm, git, sqlite …
    "remote" command into a local execution (ADR-008).
 6. Commits: conventional, small, one concern each. This repo's history is
    read as documentation (see `docs/ai/decisions.md`).
+7. **Never trust `auto` to pick an explicit shell.** `run_command` and the
+   job/scheduler paths share `core/shell.ts`. Keep `shell` present in every
+   schema (ADR-008), report the real exit code, and kill the whole process
+   tree on timeout. PowerShell/cmd correctness must be verified on Windows;
+   fake-CLI tests do not count as live Tailscale verification.
 
 ## Commands
 
 ```bash
 npm run build      # tsc → dist/
-npm test           # vitest, 107 tests
+npm test           # vitest; build first because CLI/boot tests execute dist/
 npm run dev        # tsx watch (local only)
 ramcp doctor       # after deploying: full-chain health check
+ramcp tunnel --stable   # stable public HTTPS via Tailscale Funnel (docs above)
 ```
 
 Deploy flow: build → test → `npm publish` → `npm i -g remote-access-mcp@latest`
