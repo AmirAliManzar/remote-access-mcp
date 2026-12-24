@@ -1,5 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { which } from './platform.js';
 
 /**
@@ -202,8 +204,23 @@ function encodePowerShell(command: string): string {
   return Buffer.from(script, 'utf16le').toString('base64');
 }
 
+/**
+ * cmd.exe batch used instead of passing the command on its command line.
+ * cmd's own echo parser turns non-ASCII command-line arguments into "?" under
+ * some redirected/non-console setups, and CreateProcess caps command lines at
+ * ~32K. A UTF-8 batch whose first line switches to code page 65001 avoids both.
+ */
+export function buildCmdBatchScript(command: string): string {
+  return `@echo off\r\nchcp 65001>nul\r\n${command.replace(/\r?\n/g, '\r\n')}\r\n`;
+}
+
+export interface ShellInvocationOptions {
+  /** Absolute batch path prepared by prepareShellInvocation() for cmd.exe. */
+  cmdBatchFile?: string;
+}
+
 /** Build the exact argv/executable pair for a resolved shell. */
-export function buildShellInvocation(resolved: ResolvedShell, command: string): ShellInvocation {
+export function buildShellInvocation(resolved: ResolvedShell, command: string, options: ShellInvocationOptions = {}): ShellInvocation {
   const { shell, file } = resolved;
   if (shell === 'bash' || shell === 'zsh' || shell === 'fish') {
     return { shell, file, args: ['-lc', command] };
@@ -215,26 +232,44 @@ export function buildShellInvocation(resolved: ResolvedShell, command: string): 
     return { shell, file, args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShell(command)] };
   }
   if (shell === 'cmd') {
-    // /s strips exactly the outer quote pair. windowsVerbatimArguments stops
-    // libuv from re-quoting the already assembled cmd.exe command line.
-    // Switching the console to UTF-8 makes Unicode builtins round-trip.
+    // /s strips the outer quote pair around the batch path;
+    // windowsVerbatimArguments stops libuv from re-quoting it.
+    if (!options.cmdBatchFile) throw new Error('cmd.exe commands must be materialized with prepareShellInvocation().');
     return {
       shell,
       file,
-      args: ['/d', '/q', '/s', '/c', `"chcp 65001>nul & ${command}"`],
+      args: ['/d', '/q', '/s', '/c', `"${options.cmdBatchFile}"`],
       windowsVerbatimArguments: true,
     };
   }
   throw new Error(`Unsupported shell "${String(shell)}".`);
 }
 
+export interface PreparedShellInvocation extends ShellInvocation {
+  cleanup(): void;
+}
+
 /**
- * Backwards-compatible helper for internal callers that need argv directly.
- * New code should use executeShell()/execShell() so cmd.exe gets its required
- * windowsVerbatimArguments flag.
+ * Materialize a shell-specific invocation. POSIX shells and PowerShell carry
+ * the command in argv/stdin-safe form; cmd.exe gets a private temporary batch
+ * file that the caller must clean up after the child closes.
  */
-export function shellCommand(command: string, requested: ShellName | string = 'auto'): ShellInvocation {
-  return buildShellInvocation(resolveShell(requested), command);
+export function prepareShellInvocation(resolved: ResolvedShell, command: string): PreparedShellInvocation {
+  if (resolved.shell !== 'cmd') {
+    return { ...buildShellInvocation(resolved, command), cleanup: () => {} };
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-cmd-'));
+  try {
+    const batch = path.join(dir, 'run.cmd');
+    fs.writeFileSync(batch, buildCmdBatchScript(command), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return {
+      ...buildShellInvocation(resolved, command, { cmdBatchFile: batch }),
+      cleanup: () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } },
+    };
+  } catch (error) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    throw error;
+  }
 }
 
 /** Environment that keeps child output plain and UTF-8 across platforms. */
@@ -244,10 +279,11 @@ export function childEnv(): NodeJS.ProcessEnv {
     TERM: 'dumb',
     NO_COLOR: '1',
   };
-  if (process.platform === 'win32') {
-    base.POWERSHELL_TELEMETRY_OPTOUT = '1';
-    base.POWERSHELL_UPDATECHECK = 'Off';
-  } else {
+  // Keep PowerShell startup deterministic and offline on every platform.
+  base.POWERSHELL_TELEMETRY_OPTOUT = '1';
+  base.POWERSHELL_UPDATECHECK = 'Off';
+  base.DOTNET_CLI_TELEMETRY_OPTOUT = '1';
+  if (process.platform !== 'win32') {
     base.LANG = process.env.LANG || (process.platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8');
   }
   return base;
@@ -297,9 +333,9 @@ export function terminateShellProcess(child: ChildProcess): void {
  */
 export function executeShell(command: string, options: ShellExecutionOptions = {}): Promise<ShellExecutionResult> {
   return new Promise((resolve, reject) => {
-    let invocation: ShellInvocation;
+    let invocation: PreparedShellInvocation;
     try {
-      invocation = buildShellInvocation(resolveShell(options.shell ?? 'auto', options.context), command);
+      invocation = prepareShellInvocation(resolveShell(options.shell ?? 'auto', options.context), command);
     } catch (error) {
       reject(error);
       return;
@@ -321,6 +357,7 @@ export function executeShell(command: string, options: ShellExecutionOptions = {
         detached: process.platform !== 'win32',
       });
     } catch (error: any) {
+      invocation.cleanup();
       reject(new Error(`Failed to start ${invocation.shell}: ${error?.message || error}`));
       return;
     }
@@ -370,12 +407,14 @@ export function executeShell(command: string, options: ShellExecutionOptions = {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      invocation.cleanup();
       reject(new Error(`Failed to start ${invocation.shell} (${invocation.file}): ${error.message}`));
     });
     child.once('close', (code, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      invocation.cleanup();
       resolve({
         shell: invocation.shell,
         file: invocation.file,

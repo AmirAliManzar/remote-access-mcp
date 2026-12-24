@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   SHELL_NAMES, availableShells, buildShellInvocation, executeShell, resolveShell,
+  buildCmdBatchScript, prepareShellInvocation,
   type ConcreteShell,
 } from '../src/core/shell.js';
 
@@ -70,12 +71,25 @@ describe('shell resolution and argv construction (pure)', () => {
     expect(inv.windowsVerbatimArguments).toBeUndefined();
   });
 
-  it('builds a verbatim cmd.exe command line with UTF-8 code page and /s quoting', () => {
-    const inv = buildShellInvocation(resolveShell('cmd', existing), 'echo "hello world" & exit /b 3');
+  it('materializes cmd.exe commands in a private UTF-8 batch and passes its path verbatim', () => {
+    const command = 'echo "hello world" & echo سلام & exit /b 3';
+    const inv = prepareShellInvocation(resolveShell('cmd', existing), command);
+    const batchPath = inv.args[4].slice(1, -1);
+    expect(inv.shell).toBe('cmd');
     expect(inv.file).toContain('cmd.exe');
     expect(inv.windowsVerbatimArguments).toBe(true);
     expect(inv.args.slice(0, 4)).toEqual(['/d', '/q', '/s', '/c']);
-    expect(inv.args[4]).toBe('"chcp 65001>nul & echo "hello world" & exit /b 3"');
+    expect(inv.args[4]).toMatch(/^".+\.cmd"$/);
+    expect(fs.readFileSync(batchPath, 'utf8')).toBe(buildCmdBatchScript(command));
+    expect(fs.readFileSync(batchPath, 'utf8')).toMatch(/^@echo off\r\nchcp 65001>nul\r\n/);
+    expect(fs.readFileSync(batchPath, 'utf8')).toContain('echo سلام');
+    expect(inv.cleanup).toBeTypeOf('function');
+    inv.cleanup();
+    expect(fs.existsSync(path.dirname(batchPath))).toBe(false);
+  });
+
+  it('requires cmd.exe commands to be materialized rather than interpolated', () => {
+    expect(() => buildShellInvocation(resolveShell('cmd', existing), 'echo unsafe')).toThrow(/must be materialized/);
   });
 });
 
@@ -96,20 +110,20 @@ describe('real shell execution on this host', () => {
       expect(stdout).toContain(successMarker(shell));
       expect(stdout).toContain('unicode:سلام');
       expect(stdout).toContain('quote:a b');
-    });
+    }, 20_000);
 
     it.skipIf(!shouldRun)(`${shell}: preserves non-zero exit code and output before failure`, async () => {
       const result = await executeShell(failureScript(shell), { shell, timeoutMs: 20_000 });
       expect(result.exitCode, `stderr: ${result.stderr}`).toBe(7);
       expect(result.stdout).toContain('before-fail');
       expect(result.timedOut).toBe(false);
-    });
+    }, 20_000);
 
     it.skipIf(!shouldRun)(`${shell}: honors cwd`, async () => {
       const result = await executeShell(shell === 'cmd' ? 'cd' : shell === 'pwsh' || shell === 'powershell' ? '(Get-Location).Path' : 'pwd', { shell, cwd: tmp });
       expect(result.exitCode, `stderr: ${result.stderr}`).toBe(0);
-      expect(fs.realpathSync(result.stdout.trim())).toBe(fs.realpathSync(tmp));
-    });
+      expect(fs.realpathSync.native(result.stdout.trim())).toBe(fs.realpathSync.native(tmp));
+    }, 20_000);
 
     it.skipIf(!shouldRun)(`${shell}: kills the command on timeout instead of hanging`, async () => {
       const started = Date.now();

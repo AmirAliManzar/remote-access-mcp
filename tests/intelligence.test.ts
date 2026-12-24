@@ -13,7 +13,7 @@ describe('developer intelligence', () => {
     fs.writeFileSync(path.join(root, 'src', 'b.ts'), "import { a } from './a.js'; export const b = a;\n");
     fs.writeFileSync(path.join(root, 'src', 'c.ts'), "import { b } from './b.js'; export const c = b;\n");
     const result = await impactAnalysisForTest(root, ['src/a.ts']);
-    expect(result.impacted).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts']);
+    expect(result.impacted.map((p: string) => p.replace(/\\/g, '/'))).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts']);
   });
 
   it('isolates project profiles by token fingerprint', () => {

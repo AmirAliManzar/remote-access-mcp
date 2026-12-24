@@ -7,7 +7,7 @@ import {
   writeRuntimeState, readRuntimeState, clearRuntimeState,
   runtimeStatePath, dataDir,
 } from '../src/core/platform.js';
-import { dataDirForHome, isolatedEnv } from './helpers.js';
+import { dataDirForHome, getFreePort, isolatedEnv } from './helpers.js';
 
 // Point every helper at an isolated HOME so tests never touch real state.
 const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-rt-'));
@@ -59,24 +59,27 @@ describe('runtime state (live tunnel bookkeeping)', () => {
 describe('tunnel never clobbers config', () => {
   it('gateway writes runtime state and cleans it up on exit', async () => {
     const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-rt-live-'));
+    const port = await getFreePort();
     const child = spawn(process.execPath, [
       path.resolve(__dirname, '..', 'dist', 'server', 'run.js'),
     ], {
       env: isolatedEnv(cliHome, {
-        RAMCP_PORT: String(19777 + Math.floor(Math.random() * 200)),
+        RAMCP_PORT: String(port),
         RAMCP_TOKEN: 'rt-live-check',
         RAMCP_HOST: '127.0.0.1',
       }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
+    let stdout = '';
     child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
     const closed = new Promise<number | null>((resolve) => child.once('close', (code) => resolve(code)));
     const runtimeFile = path.join(dataDirForHome(cliHome), 'runtime.json');
     try {
       const deadline = Date.now() + 10_000;
       while (!fs.existsSync(runtimeFile)) {
-        if (child.exitCode !== null) throw new Error(`gateway exited before writing runtime state: ${stderr}`);
+        if (child.exitCode !== null) throw new Error(`gateway exited before writing runtime state (exit ${child.exitCode}):\n${stderr}\n${stdout}`);
         if (Date.now() > deadline) throw new Error(`gateway did not write runtime state in time: ${stderr}`);
         await new Promise((resolve) => setTimeout(resolve, 50));
       }

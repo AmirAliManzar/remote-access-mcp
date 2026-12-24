@@ -6,7 +6,7 @@ import {
   platform, isWindows, isMac, isLinux, which, dataDir,
   normalizePathForCompare, platformLabel,
 } from '../src/core/platform.js';
-import { shellCommand, childEnv } from '../src/core/shell.js';
+import { childEnv, prepareShellInvocation, resolveShell } from '../src/core/shell.js';
 import { isPathAllowed, resolveReal, type PolicyConfig } from '../src/core/policy.js';
 
 describe('platform layer', () => {
@@ -17,13 +17,18 @@ describe('platform layer', () => {
   });
 
   it('picks a shell appropriate for the platform', () => {
-    const { file, args } = shellCommand('echo hi');
-    const shellName = path.basename(file).replace(/\.exe$/i, '').toLowerCase();
-    if (isWindows()) {
-      expect(['pwsh', 'powershell', 'cmd']).toContain(shellName);
-    } else {
-      expect(['bash', 'zsh', 'sh', 'dash', 'ksh', 'fish']).toContain(shellName);
-      expect(args).toContain('echo hi');
+    const invocation = prepareShellInvocation(resolveShell('auto'), 'echo hi');
+    try {
+      const { file, args } = invocation;
+      const shellName = path.basename(file).replace(/\.exe$/i, '').toLowerCase();
+      if (isWindows()) {
+        expect(['pwsh', 'powershell', 'cmd']).toContain(shellName);
+      } else {
+        expect(['bash', 'zsh', 'sh', 'dash', 'ksh', 'fish']).toContain(shellName);
+        expect(args).toContain('echo hi');
+      }
+    } finally {
+      invocation.cleanup();
     }
   });
 

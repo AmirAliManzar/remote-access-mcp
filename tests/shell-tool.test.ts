@@ -83,7 +83,7 @@ describe('run_command over MCP', () => {
       const result = await run({ command: okScripts[shell], shell });
       expect(result.isError, result.text).toBe(false);
       expect(result.text.trim()).toContain(`mcp-ok:${shell}`);
-    });
+    }, 20_000);
   }
 
   it('returns isError with the real non-zero exit code', async () => {

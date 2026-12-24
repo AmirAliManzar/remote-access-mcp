@@ -3,7 +3,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { dataDir } from './platform.js';
-import { buildShellInvocation, childEnv, resolveShell, terminateShellProcess, type ShellName } from './shell.js';
+import { childEnv, prepareShellInvocation, resolveShell, terminateShellProcess, type PreparedShellInvocation, type ShellName } from './shell.js';
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timed_out';
 export interface JobRecord {
@@ -103,23 +103,53 @@ export class JobManager {
     while (this.running < this.maxWorkers && this.queue.length) {
       const id = this.queue.shift()!; const j = this.jobs.get(id); if (!j || j.status !== 'queued') continue;
       this.running++; j.status = 'running'; j.started = new Date().toISOString(); j.ownerId = this.workerId; j.ownerPid = process.pid; this.markDirty(id); this.persist();
-      const invocation = buildShellInvocation(resolveShell(j.shell || 'auto'), j.command);
+      let invocation: PreparedShellInvocation;
+      try {
+        invocation = prepareShellInvocation(resolveShell(j.shell || 'auto'), j.command);
+      } catch (e: any) {
+        j.status = 'failed';
+        j.error = e?.message || String(e);
+        j.output = '(no output)';
+        j.finished = new Date().toISOString();
+        j.ownerId = undefined;
+        j.ownerPid = undefined;
+        this.running--;
+        this.markDirty(id);
+        this.persist();
+        continue;
+      }
       j.attempts++;
       this.markDirty(j.id);
       this.persist();
-      const child = spawn(invocation.file, invocation.args, {
-        cwd: j.cwd || undefined,
-        env: childEnv(),
-        windowsHide: true,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
-        detached: process.platform !== 'win32',
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(invocation.file, invocation.args, {
+          cwd: j.cwd || undefined,
+          env: childEnv(),
+          windowsHide: true,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments === true,
+          detached: process.platform !== 'win32',
+        });
+      } catch (e: any) {
+        invocation.cleanup();
+        j.status = 'failed';
+        j.error = e?.message || String(e);
+        j.output = '(no output)';
+        j.finished = new Date().toISOString();
+        j.ownerId = undefined;
+        j.ownerPid = undefined;
+        this.running--;
+        this.markDirty(id);
+        this.persist();
+        continue;
+      }
       (j as any).__child = child;
       const timer = setTimeout(() => { (j as any).__timedOut = true; terminateShellProcess(child); }, j.timeoutMs);
       const append = (chunk: Buffer | string) => { if (j.output.length >= MAX_OUTPUT) { j.truncated = true; return; } const s = String(chunk); const room = MAX_OUTPUT - j.output.length; j.output += s.slice(0, room); if (s.length > room) j.truncated = true; this.markDirty(j.id); this.persist(); };
-      child.stdout.on('data', append); child.stderr.on('data', x => append(`\n--- stderr ---\n${x}`));
-      child.on('error', e => { j.error = e.message; this.markDirty(j.id); this.persist(); });
+      child.stdout?.on('data', append); child.stderr?.on('data', x => append(`\n--- stderr ---\n${x}`));
+      child.on('error', e => { invocation.cleanup(); j.error = e.message; this.markDirty(j.id); this.persist(); });
       child.on('close', (code, signal) => {
+        invocation.cleanup();
         clearTimeout(timer); delete (j as any).__child; j.exitCode = code; j.signal = signal;
         if ((j as any).__timedOut) { delete (j as any).__timedOut; j.status = 'timed_out'; j.error = `Job timed out after ${j.timeoutMs}ms`; }
         else if (signal === 'SIGTERM' && !code) j.status = 'cancelled';

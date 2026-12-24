@@ -1,4 +1,18 @@
 import path from 'node:path';
+import net from 'node:net';
+
+/** Ask the OS for a currently free loopback port (avoids CI excluded ranges). */
+export async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close((error) => error ? reject(error) : resolve(port));
+    });
+  });
+}
 
 /**
  * Environment for a child process whose config must live under `home` on
