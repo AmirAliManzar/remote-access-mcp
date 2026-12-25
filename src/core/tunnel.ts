@@ -90,9 +90,14 @@ export function extractQuickTunnelUrl(text: string): string | null {
 
 export interface TunnelHandle {
   url: string;
-  child: ChildProcess;
-  stop(): void;
+  /** Provider process, or null for daemon-backed tunnels such as Tailscale. */
+  child: ChildProcess | null;
+  stop(): void | Promise<void>;
   provider?: string;
+  /** Stable tunnels keep the same URL across recovery instead of rotating providers. */
+  stable?: boolean;
+  /** Reconcile provider state in place (Tailscale Serve/Funnel). */
+  recover?: () => Promise<void>;
 }
 
 /**

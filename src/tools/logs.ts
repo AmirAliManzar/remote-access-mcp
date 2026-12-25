@@ -78,16 +78,17 @@ export function registerLogTools(server: McpServer, ctx: ToolContext): void {
     },
     async ({ unit, lines }) => {
       assertToolPermitted({ tool: 'journal', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
-      const { isWindows, isMac, which, shellCommand, childEnv } = await import('../core/platform.js');
+      const { isWindows, isMac, which } = await import('../core/platform.js');
+      const { execShell } = await import('../core/shell.js');
       const n = Math.min(lines, 500);
       try {
         if (isWindows()) {
-          const { file, args } = shellCommand(
+          const { stdout } = await execShell(
             `Get-WinEvent -MaxEvents ${n} -FilterHashtable @{LogName='System'} | ` +
             `Where-Object { $_.ProviderName -like '*${unit.replace(/'/g, '')}*' -or $_.Message -like '*${unit.replace(/'/g, '')}*' } | ` +
-            `Select-Object TimeCreated,LevelDisplayName,ProviderName,Message | Format-List | Out-String -Width 200`
+            `Select-Object TimeCreated,LevelDisplayName,ProviderName,Message | Format-List | Out-String -Width 200`,
+            { maxBuffer: 8 * 1024 * 1024 },
           );
-          const { stdout } = await exec(file, args, { env: childEnv(), windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
           return { content: [{ type: 'text', text: stdout.slice(0, MAX) || '(no entries)' }] };
         }
         if (which('journalctl')) {

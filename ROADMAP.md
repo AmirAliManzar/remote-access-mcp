@@ -139,11 +139,28 @@ the change. No phase publishes or pushes automatically.
 
 ## Under consideration
 
+- [ ] Startup tunnel retry when a service launches before network/Tailscale is
+      ready (currently restart after Tailscale connects; see the operator guide).
+- [ ] Named Cloudflare Tunnel helper on an operator-owned domain as a second
+      stable-URL option when Tailscale is unreachable from Iran.
+- [ ] Live tailnet smoke verification of Tailscale Funnel/Serve in CI or a
+      maintainer-run checklist (unit/fake-CLI tests are automated).
 - [ ] Long-running commands: background jobs + poll (MCP clients time out
       before a 10-minute deploy does)
 - [ ] Binary file transfer (current tools are text/base64-oriented)
 - [ ] Log follow-mode streaming into the chat
 - [ ] WebSocket transport — deferred: no supported client requires it today
+
+## Cross-platform reliability (this branch)
+
+- [x] Explicit shell selection/runtime for bash, zsh, fish, sh, dash, ksh,
+      pwsh, Windows PowerShell, cmd; real exit codes, UTF-8, tree-kill timeouts,
+      approval binding, background/scheduled command parity.
+- [x] Stable Tailscale Funnel/Serve provider with ownership-safe cleanup,
+      in-place recovery, conflict refusal and rollback on failed health.
+- [x] Linux/macOS/Windows installer and service argument/quoting hardening.
+- [ ] Real Windows PowerShell 5.1 / PowerShell 7 / cmd.exe test run (CI matrix).
+- [ ] Real Tailscale tailnet Funnel/Serve test (requires an account; guide §5).
 
 ## Non-goals
 

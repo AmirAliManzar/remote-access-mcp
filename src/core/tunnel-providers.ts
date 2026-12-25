@@ -6,10 +6,23 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { startQuickTunnel, type TunnelHandle } from './tunnel.js';
 import { which } from './platform.js';
+import {
+  EPHEMERAL_TUNNEL_PROVIDERS, TUNNEL_PROVIDER_NAMES, isStableTunnelProvider,
+  type EphemeralTunnelProvider, type TunnelProviderName,
+} from './tunnel-types.js';
+import {
+  startTailscaleTunnel, type TailscaleMode, type TailscaleRunner,
+} from './tailscale.js';
 
-export type TunnelProviderName = 'cloudflare' | 'pinggy' | 'localhostrun' | 'nport';
+export { TUNNEL_PROVIDER_NAMES };
+export type { TunnelProviderName };
 
-export const TUNNEL_PROVIDERS: TunnelProviderName[] = ['cloudflare', 'pinggy', 'localhostrun', 'nport'];
+/**
+ * Ephemeral providers used by auto selection/recovery. Tailscale is opt-in
+ * (`--provider tailscale`) because a stable URL is a separate deployment
+ * choice and needs a Tailscale account + Funnel setup.
+ */
+export const TUNNEL_PROVIDERS: EphemeralTunnelProvider[] = [...EPHEMERAL_TUNNEL_PROVIDERS];
 
 export interface TunnelProviderOptions {
   port: number;
@@ -19,6 +32,11 @@ export interface TunnelProviderOptions {
   expectedVersion?: string;
   healthTimeoutMs?: number;
   debug?: boolean;
+  /** Stable-provider settings (Tailscale). */
+  tailscaleHttpsPort?: number;
+  tailscaleBin?: string;
+  tailscaleRunner?: TailscaleRunner;
+  tailscaleMarkerPath?: string;
 }
 
 export interface TunnelHealth {
@@ -50,14 +68,14 @@ export async function verifyTunnelHealth(url: string, expectedVersion?: string, 
   }
 }
 
-const URL_PATTERNS: Record<TunnelProviderName, RegExp> = {
+const URL_PATTERNS: Record<EphemeralTunnelProvider, RegExp> = {
   pinggy: /https:\/\/[^\s"'<>]+\.(?:free\.pinggy\.net|pinggy-free\.link)/gi,
   localhostrun: /https:\/\/[^\s"'<>]+\.lhr\.life/gi,
   cloudflare: /https:\/\/[a-z0-9-]+\.trycloudflare\.com/gi,
   nport: /https:\/\/[a-z0-9-]+\.(?:nport\.link|nport\.online)/gi,
 };
 
-function startSshTunnel(name: TunnelProviderName, opts: TunnelProviderOptions, args: string[]): Promise<TunnelHandle> {
+function startSshTunnel(name: EphemeralTunnelProvider, opts: TunnelProviderOptions, args: string[]): Promise<TunnelHandle> {
   const ssh = which('ssh');
   if (!ssh) throw new Error(`${name}: ssh is not installed`);
   const sshArgs = [
@@ -167,7 +185,7 @@ function startSshTunnel(name: TunnelProviderName, opts: TunnelProviderOptions, a
     });
   });
 }
-function startProcessTunnel(name: TunnelProviderName, opts: TunnelProviderOptions, command: string, args: string[]): Promise<TunnelHandle> {
+function startProcessTunnel(name: EphemeralTunnelProvider, opts: TunnelProviderOptions, command: string, args: string[]): Promise<TunnelHandle> {
   const isWindows = process.platform === 'win32';
   const normalizedCommand = isWindows ? command.replace(/^"|"$/g, '') : command;
   const child = spawn(normalizedCommand, args, {
@@ -234,6 +252,21 @@ function startProcessTunnel(name: TunnelProviderName, opts: TunnelProviderOption
 
 export async function startTunnelProvider(name: TunnelProviderName, opts: TunnelProviderOptions): Promise<TunnelHandle> {
   const host = opts.host || '127.0.0.1';
+  if (isStableTunnelProvider(name)) {
+    const mode: TailscaleMode = name === 'tailscale-serve' ? 'serve' : 'funnel';
+    return startTailscaleTunnel({
+      port: opts.port,
+      host,
+      mode,
+      httpsPort: opts.tailscaleHttpsPort,
+      bin: opts.tailscaleBin,
+      runner: opts.tailscaleRunner,
+      markerPath: opts.tailscaleMarkerPath,
+      log: opts.log,
+      expectedVersion: opts.expectedVersion,
+      healthTimeoutMs: opts.healthTimeoutMs ?? 45_000,
+    });
+  }
   if (name === 'cloudflare') {
     const handle = await startQuickTunnel(opts);
     if (!opts.expectedVersion) return handle;
@@ -241,11 +274,11 @@ export async function startTunnelProvider(name: TunnelProviderName, opts: Tunnel
     let health = await verifyTunnelHealth(handle.url, opts.expectedVersion, 4_000);
     while (!health.healthy && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 1_500));
-      if (handle.child.exitCode !== null) break;
+      if (handle.child && handle.child.exitCode !== null) break;
       health = await verifyTunnelHealth(handle.url, opts.expectedVersion, 4_000);
     }
     if (!health.healthy) {
-      handle.stop();
+      await handle.stop();
       throw new Error(`cloudflare public endpoint failed health verification: ${health.reason || 'unknown error'}`);
     }
     opts.log?.('cloudflare: public endpoint verified');

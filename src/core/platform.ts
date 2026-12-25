@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 export type Platform = 'linux' | 'darwin' | 'win32';
 
@@ -15,28 +16,6 @@ export function platform(): Platform {
 export const isWindows = () => platform() === 'win32';
 export const isMac = () => platform() === 'darwin';
 export const isLinux = () => platform() === 'linux';
-
-/**
- * The shell used by run_command.
- * Windows: PowerShell when available (better quoting, UTF-8), else cmd.exe.
- * POSIX: bash when available, else sh.
- */
-export function shellCommand(command: string): { file: string; args: string[] } {
-  if (isWindows()) {
-    if (which('pwsh')) return { file: 'pwsh', args: ['-NoLogo', '-NonInteractive', '-Command', command] };
-    if (which('powershell')) return { file: 'powershell', args: ['-NoLogo', '-NonInteractive', '-Command', command] };
-    return { file: 'cmd.exe', args: ['/d', '/s', '/c', command] };
-  }
-  if (which('bash')) return { file: 'bash', args: ['-lc', command] };
-  return { file: 'sh', args: ['-c', command] };
-}
-
-/** Env that keeps child output plain and UTF-8 across platforms. */
-export function childEnv(): NodeJS.ProcessEnv {
-  return isWindows()
-    ? { ...process.env, TERM: 'dumb' }
-    : { ...process.env, TERM: 'dumb', LANG: process.env.LANG || 'C.UTF-8' };
-}
 
 const whichCache = new Map<string, string | null>();
 
@@ -136,4 +115,22 @@ export function hasSystemd(): boolean {
 /** Human label for banners and `ramcp doctor`. */
 export function platformLabel(): string {
   return `${platform()} ${os.release()} (${os.arch()})`;
+}
+
+/**
+ * True when the module identified by `metaUrl` is the script Node was asked to
+ * run. Comparing import.meta.url with `file://${argv[1]}` fails on Windows
+ * (file:///D:/... vs file://D:\...) and for paths containing spaces or
+ * non-ASCII characters because URLs are percent-encoded. Use real paths on
+ * both sides and the same platform-aware comparison as the policy engine.
+ */
+export function isMainModule(metaUrl: string, argvPath: string | undefined = process.argv[1]): boolean {
+  if (!argvPath) return false;
+  try {
+    const self = fs.realpathSync.native(fileURLToPath(metaUrl));
+    const entry = fs.realpathSync.native(path.resolve(argvPath));
+    return normalizePathForCompare(self) === normalizePathForCompare(entry);
+  } catch {
+    return false;
+  }
 }

@@ -17,7 +17,10 @@ import {
   readRuntimeState,
 } from '../core/platform.js';
 import { ensureCloudflared, resolveCloudflared } from '../core/tunnel.js';
-import { startTunnelProvider, startTunnelAuto, type TunnelProviderName } from '../core/tunnel-providers.js';
+import { type TunnelProviderName } from '../core/tunnel-providers.js';
+import { TUNNEL_PROVIDER_NAMES, isTunnelProviderName } from '../core/tunnel-types.js';
+import { parseTailscaleStatus, resolveTailscaleBin, runTailscaleCli } from '../core/tailscale.js';
+import { describeShells } from '../core/shell.js';
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
@@ -34,7 +37,11 @@ Usage:
 Getting started:
   init [--paths a,b]            Create config + first token
   start [--tunnel] [--provider P] [--direct] [--port P] Run the gateway
-  tunnel [--provider P] [--debug] [--direct] Start gateway + public URL (auto|localhostrun|cloudflare|pinggy|nport)
+  tunnel [--provider P|--stable] [--debug] [--direct] Start gateway + URL
+      providers: auto|localhostrun|cloudflare|pinggy|nport|tailscale|tailscale-serve
+      --stable = --provider tailscale: stable public Funnel URL (fixed Tailscale HTTPS name)
+      --provider tailscale-serve: stable, private to devices in your tailnet
+      --tailscale-port P         Funnel/Serve HTTPS port (default 443; Funnel: 443, 8443, 10000)
   url [token]                   Print the connector URL for a chatbot
   doctor                        Diagnose everything in one pass
   status                        Config + service summary
@@ -61,7 +68,8 @@ Audit:
   audit chain                   Verify tamper-evident hash chain
 
 Service (autostart):
-  service install [--domain D]  systemd (Linux) / launchd (macOS) / schtasks (Windows)
+  service install [--tunnel] [--stable|--provider P] [--tailscale-port P] [--domain D]
+                                systemd (Linux) / launchd (macOS) / schtasks (Windows)
   service start | stop | restart | uninstall | logs [-f] | status
 
 Other:
@@ -96,7 +104,7 @@ function parseArgs(argv: string[]): Args {
   const flags = new Set<string>();
   const values = new Map<string, string>();
   // Flags that always take a value (so `--paths /a /b` still works positionally)
-  const valueFlags = new Set(['name', 'paths', 'deny', 'scopes', 'rpm', 'expires', 'token', 'host', 'port', 'domain', 'tool', 'since', 'limit', 'tools', 'url', 'events', 'out', 'note', 'role', 'commands', 'approval', 'provider', 'direct-port']);
+  const valueFlags = new Set(['name', 'paths', 'deny', 'scopes', 'rpm', 'expires', 'token', 'host', 'port', 'domain', 'tool', 'since', 'limit', 'tools', 'url', 'events', 'out', 'note', 'role', 'commands', 'approval', 'provider', 'direct-port', 'tailscale-port']);
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a.startsWith('--')) {
@@ -197,7 +205,8 @@ function cmdInit(args: Args): void {
 Next steps:
   1. ramcp policy allow ~/projects     # what the AI may read/write
   2. ramcp policy shell on             # optional: allow commands
-  3. ramcp tunnel                      # public https URL (laptops, no port forward)
+  3. ramcp tunnel --stable             # stable public HTTPS URL via Tailscale Funnel
+     or: ramcp tunnel                  # ephemeral public URL (no Tailscale needed)
      or: ramcp service install         # autostart on a server with a domain
 `);
 }
@@ -205,14 +214,44 @@ Next steps:
 // ---------------------------------------------------------------------------
 // start / tunnel
 // ---------------------------------------------------------------------------
+function tunnelProviderArg(args: Args): TunnelProviderName | 'auto' | undefined {
+  const raw = args.values.get('provider');
+  if (args.flags.has('stable')) {
+    if (raw && raw !== 'tailscale') {
+      console.error('--stable is an alias for --provider tailscale; do not combine it with a different --provider.');
+      process.exit(1);
+    }
+    return 'tailscale';
+  }
+  if (raw === undefined) return undefined;
+  if (raw === 'auto' || isTunnelProviderName(raw)) return raw;
+  console.error(`Unknown tunnel provider "${raw}". Choose one of: auto, ${TUNNEL_PROVIDER_NAMES.join(', ')}.`);
+  console.error('Stable public HTTPS address: ramcp tunnel --stable (uses Tailscale Funnel).');
+  process.exit(1);
+}
+
+function tailscalePortArg(args: Args): number | undefined {
+  const raw = args.values.get('tailscale-port');
+  if (raw === undefined) return undefined;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`Invalid --tailscale-port "${raw}": expected an integer from 1 to 65535.`);
+    process.exit(1);
+  }
+  return port;
+}
+
 async function cmdStart(args: Args): Promise<void> {
   const { runServer } = await import('../server/run.js');
+  const tunnelProvider = tunnelProviderArg(args);
+  const tailscaleHttpsPort = tailscalePortArg(args);
   await runServer({
     host: args.values.get('host'),
     port: args.values.has('port') ? parseInt(args.values.get('port')!, 10) : undefined,
     readOnly: args.flags.has('read-only'),
     tunnel: args.flags.has('tunnel'),
-    tunnelProvider: args.values.get('provider') as TunnelProviderName | 'auto' | undefined,
+    tunnelProvider,
+    tailscaleHttpsPort,
     direct: args.flags.has('direct'),
     directPort: args.values.has('direct-port') ? parseInt(args.values.get('direct-port')!, 10) : undefined,
     debug: args.flags.has('debug'),
@@ -221,12 +260,15 @@ async function cmdStart(args: Args): Promise<void> {
 
 async function cmdTunnel(args: Args): Promise<void> {
   const { runServer } = await import('../server/run.js');
+  const tunnelProvider = tunnelProviderArg(args);
+  const tailscaleHttpsPort = tailscalePortArg(args);
   await runServer({
     host: args.values.get('host'),
     port: args.values.has('port') ? parseInt(args.values.get('port')!, 10) : undefined,
     readOnly: args.flags.has('read-only'),
     tunnel: !args.flags.has('direct'),
-    tunnelProvider: args.values.get('provider') as TunnelProviderName | 'auto' | undefined,
+    tunnelProvider,
+    tailscaleHttpsPort,
     direct: args.flags.has('direct'),
     directPort: args.values.has('direct-port') ? parseInt(args.values.get('direct-port')!, 10) : undefined,
     debug: args.flags.has('debug'),
@@ -514,8 +556,31 @@ async function cmdDoctor(args: Args): Promise<void> {
   else if (serviceIsInstalled()) warn('service', `${serviceLabel()} installed but not active`);
 
   // tunnel readiness
+  const shells = describeShells();
+  if (shells.defaultShell) ok('shell', `${shells.defaultShell} (auto) · installed: ${shells.available.join(', ') || 'none'}`);
+  else warn('shell', 'no supported shell found — `run_command` is unavailable');
   const cf = resolveCloudflared();
   cf ? ok('tunnel', `cloudflared ready (${cf})`) : warn('tunnel', 'cloudflared not installed yet — `ramcp tunnel` downloads it automatically');
+  const ts = resolveTailscaleBin();
+  if (!ts) {
+    warn('tailscale', 'CLI not found — optional; needed only for `ramcp tunnel --stable`');
+  } else {
+    const tsStatus = await runTailscaleCli(ts, ['status', '--json'], 8_000);
+    if (tsStatus.code !== 0) {
+      warn('tailscale', `CLI found (${ts}) but status failed: ${(tsStatus.stderr || tsStatus.stdout || 'daemon unreachable').trim().split('\n')[0]}`);
+    } else {
+      try {
+        const status = parseTailscaleStatus(tsStatus.stdout);
+        if (status.backendState === 'Running' && status.dnsName) {
+          ok('tailscale', `${status.backendState} · ${status.dnsName} (use \`ramcp tunnel --stable\` for Funnel)`);
+        } else {
+          warn('tailscale', `state ${status.backendState}${status.dnsName ? ` · ${status.dnsName}` : ' · no DNS name'}`);
+        }
+      } catch (e: any) {
+        warn('tailscale', e?.message || 'invalid status output');
+      }
+    }
+  }
 
   // live tunnel state (a running `ramcp tunnel` in another terminal)
   const rt = readRuntimeState();
@@ -681,12 +746,27 @@ function cmdService(args: Args): void {
   process.exit(1);
 }
 
+function xmlEscape(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+function systemdQuote(value: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value)) return value;
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
 function installService(args: Args): void {
   const cfg = loadConfig();
   const nodeBin = process.execPath;
   const entry = path.join(PKG_ROOT, 'dist', 'server', 'run.js');
   const dryRun = args.flags.has('dry-run');
-  const wantTunnel = args.flags.has('tunnel');
+  const provider = tunnelProviderArg(args);
+  const tailscalePort = tailscalePortArg(args);
+  const wantTunnel = args.flags.has('tunnel') || provider !== undefined || tailscalePort !== undefined;
+  const serviceArgs: string[] = [];
+  if (wantTunnel) serviceArgs.push('--tunnel');
+  if (provider) serviceArgs.push('--provider', provider);
+  if (tailscalePort !== undefined) serviceArgs.push('--tailscale-port', String(tailscalePort));
   const domain = args.values.get('domain') || '';
 
   // ---- Linux (systemd) ----
@@ -698,11 +778,11 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=${nodeBin} ${entry}${wantTunnel ? ' --tunnel' : ''}
+ExecStart=${[nodeBin, entry, ...serviceArgs].map(systemdQuote).join(' ')}
 Restart=on-failure
 RestartSec=5
 Environment=NODE_ENV=production
-Environment=HOME=${os.homedir()}
+Environment=HOME=${systemdQuote(os.homedir())}
 
 [Install]
 WantedBy=multi-user.target
@@ -720,6 +800,7 @@ WantedBy=multi-user.target
   // ---- macOS (launchd, per-user, no sudo) ----
   if (isMac()) {
     const out = path.join(configDir(), 'gateway.log');
+    const programArguments = [nodeBin, entry, ...serviceArgs].map((arg) => `    <string>${xmlEscape(arg)}</string>`).join('\n');
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -727,15 +808,14 @@ WantedBy=multi-user.target
   <key>Label</key><string>${LAUNCHD_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${nodeBin}</string>
-    <string>${entry}</string>${wantTunnel ? '\n    <string>--tunnel</string>' : ''}
+${programArguments}
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>${out}</string>
-  <key>StandardErrorPath</key><string>${out}</string>
+  <key>StandardOutPath</key><string>${xmlEscape(out)}</string>
+  <key>StandardErrorPath</key><string>${xmlEscape(out)}</string>
   <key>EnvironmentVariables</key>
-  <dict><key>HOME</key><string>${os.homedir()}</string></dict>
+  <dict><key>HOME</key><string>${xmlEscape(os.homedir())}</string></dict>
 </dict>
 </plist>
 `;
@@ -751,8 +831,9 @@ WantedBy=multi-user.target
 
   // ---- Windows (Scheduled Task at logon, no admin needed) ----
   if (isWindows()) {
-    const log = path.join(configDir(), 'gateway.log');
-    const cmd = `"${nodeBin}" "${entry}"${wantTunnel ? ' --tunnel' : ''}`;
+    // Provider names and the Tailscale port are validated simple tokens, and
+    // numeric ports need no quoting; only the two executable paths do.
+    const cmd = `"${nodeBin}" "${entry}"${serviceArgs.length ? ` ${serviceArgs.join(' ')}` : ''}`;
     if (dryRun) {
       console.log(`schtasks /create /tn ${SCHTASK_NAME} /tr ${cmd} /sc onlogon /rl limited /f`);
       return;
@@ -761,7 +842,7 @@ WantedBy=multi-user.target
       execFileSync('schtasks', ['/create', '/tn', SCHTASK_NAME, '/tr', cmd, '/sc', 'onlogon', '/rl', 'limited', '/f'], { stdio: 'inherit' });
       execFileSync('schtasks', ['/run', '/tn', SCHTASK_NAME], { stdio: 'inherit' });
       console.log(`✔ scheduled task installed and started: ${SCHTASK_NAME}`);
-      console.log(`  logs: ${log}`);
+      console.log('  note: the task runs at logon for this user; use `ramcp status` and `ramcp doctor` to inspect it.');
     } catch (e: any) {
       console.error(`schtasks failed: ${e.message}`);
       process.exit(1);
@@ -1015,6 +1096,7 @@ export async function main(argv: string[]): Promise<void> {
     launchTui();
     return;
   }
+  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-v')) { console.log(PKG.version); process.exit(0); }
   if (argv.length === 1 && (argv[0] === '-h' || argv[0] === '--help')) { console.log(HELP); process.exit(0); }
   const args = parseArgs(argv);
   if (args.flags.has('h') || args.flags.has('help')) { console.log(HELP); process.exit(0); }

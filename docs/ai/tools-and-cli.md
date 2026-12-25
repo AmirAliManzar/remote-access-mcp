@@ -40,7 +40,7 @@ packages schedule security project planning formatting documents ops web`.
 ### shell (3) — behind token `shell_enabled`
 | Tool | Notable |
 |---|---|
-| `run_command` | platform shell via `shellCommand()`; ≤600s; 60KB output cap; cwd policy-gated |
+| `run_command` | optional `shell` (`auto`, `bash`, `zsh`, `fish`, `sh`, `dash`, `ksh`, `pwsh`, `powershell`, `cmd`); ≤600s (min 1s); 60KB output cap with truncation marker; real exit code/stderr; cwd policy-gated |
 | `process_list` | ps (POSIX) / Get-Process (Win) |
 | `kill_process` | refuses gateway pid, ppid, PID 1 |
 
@@ -75,8 +75,8 @@ the gateway itself, dbus/networkd/WinDefend etc. Unit names regex-validated.
 nodejs/npm/nginx/openssh/systemd/remote-access-mcp.
 
 ### schedule (3)
-`schedule_command` (one-shot ISO time or recurring ≥60s; requires shell
-token) · `list_scheduled_tasks` · `cancel_scheduled_task`. File-backed
+`schedule_command` (one-shot ISO time or recurring ≥60s; optional `shell`;
+requires shell token) · `list_scheduled_tasks` · `cancel_scheduled_task`. File-backed
 (`schedule.json`), a 30s in-process ticker executes them.
 
 ### security (2)
@@ -108,7 +108,7 @@ persist via `saveConfig` and hot-reload; they cannot touch other tokens.
 ## New operational tools
 
 ### Jobs / workers
-- `run_background` — asynchronous shell execution through a bounded worker pool
+- `run_background` — asynchronous shell execution through a bounded worker pool; accepts optional `shell`
 - `run_parallel` — queue multiple commands for bounded parallel execution
 - `job_status` / `job_output` / `job_list` / `job_cancel` — inspect and control jobs
 
@@ -133,19 +133,19 @@ persist via `saveConfig` and hot-reload; they cannot touch other tokens.
 | Command | Subcommands / flags | Notes |
 |---|---|---|
 | `init` | `--paths a,b` | creates config + default token; re-run safe |
-| `start` | `--tunnel --read-only --host --port` | foreground |
-| `tunnel` | — | gateway + public URL; runtime state; self-checks reachability |
+| `start` | `--tunnel --provider --tailscale-port --read-only --host --port` | foreground |
+| `tunnel` | `--provider auto|localhostrun|cloudflare|pinggy|nport|tailscale|tailscale-serve` · `--stable` · `--tailscale-port` · `--direct` · `--debug` | gateway + URL; `--stable` = Tailscale Funnel; stable mappings reconcile in place; ephemeral providers self-check and auto-rotate |
 | `url` | `[name]` | live tunnel URL wins, else public_host/local |
 | `token` | `add --name --paths --deny --scopes --shell --read-only --rpm --expires` · `list [--json]` · `show [--full]` · `rotate` · `revoke` | last token can't be revoked |
 | `policy` | `allow <p…>` · `deny <p…>` · `shell on/off` · `scopes <groups|all>` (all `--token`) · `readonly on/off` (global) | multi-path, space-separated |
 | `scopes` | — | group → tools map |
 | `audit` | `--tool --since --limit --json` · `chain` | chain verifies hash chain, exit 2 on tamper |
 | `doctor` | — | platform, config, tokens, gateway, service, tunnel, public, audit |
-| `service` | `install [--domain] [--tunnel] [--dry-run]` · `uninstall` · `logs [-f]` · `status` | systemd / launchd / schtasks by OS |
+| `service` | `install [--domain] [--tunnel] [--stable|--provider P] [--tailscale-port P] [--dry-run]` · `uninstall` · `logs [-f]` · `status` | systemd / launchd / schtasks by OS; tunnel flags are passed into the unit/plist/task |
 | `schedule` | `list [--json]` | |
 | `upgrade` | `--dry-run` | npm self-update + right restart per OS |
 | `status` | — | incl. live runtime state |
-| `version` | — | |
+| `version` / `--version` / `-v` | — | prints package version; used by installers |
 | `config` | `show` · `export [--out]` · `import FILE [--merge]` | export 0600, contains live tokens; merge preserves local identity |
 | `webhook` | `add --url --events` · `list` · `on/off URL` · `remove URL` | events: `tool.error`, `tool.success`, `*` |
 | ~~`fleet`~~ | — | **removed in v3.0.0** — unknown command now |
@@ -159,7 +159,7 @@ persist via `saveConfig` and hot-reload; they cannot touch other tokens.
   "log_level": "info",
   "audit": { "enabled": true, "db_path": "…/audit.jsonl" },
   "read_only": false,
-  "tunnel": { "provider": "cloudflare", "auto_start": false },
+  "tunnel": { "provider": "cloudflare|tailscale|tailscale-serve|auto", "auto_start": false, "preferred_provider": "optional", "last_url": "optional" },
   "webhooks": [{ "url": "…", "events": ["tool.error"], "enabled": true }],
   "tokens": [{
     "id": "…", "name": "default", "token": "…", "created": "ISO",
@@ -173,11 +173,12 @@ persist via `saveConfig` and hot-reload; they cannot touch other tokens.
 Env overrides (tests, minimal deploys): `RAMCP_TOKEN RAMCP_HOST RAMCP_PORT
 RAMCP_PUBLIC_HOST RAMCP_SHELL RAMCP_ALLOWED_PATHS RAMCP_DENIED_PATHS`
 (legacy `DANA_*` still honored). `SSH_BIN` existed for fleet tests — gone.
+`RAMCP_TAILSCALE_BIN` optionally overrides CLI discovery for `--stable`.
 
 
 ### Approvals
 
-Shell approvals are persisted under the data directory, survive gateway restarts, are bound to the exact command and working directory, record the approving token fingerprint, and are atomically consumed after one execution. An approval cannot be reused for another command.
+Shell approvals are persisted under the data directory, survive gateway restarts, are bound to the exact command, working directory and requested shell, record the approving token fingerprint, and are atomically consumed after one execution. An approval cannot be reused for another command or shell.
 
 ### Plugins
 

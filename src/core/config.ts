@@ -3,6 +3,9 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { dataDir, legacyDataDir } from './platform.js';
+import type { TunnelProviderName } from './tunnel-types.js';
+
+export type { TunnelProviderName } from './tunnel-types.js';
 
 // ---------------------------------------------------------------------------
 // v2 config schema — multi-token, per-token policy/scope/expiry/rate
@@ -35,7 +38,12 @@ export interface RamcpConfig {
   /** Additional endpoint paths served alongside mcp_path (e.g. legacy /mcp). */
   mcp_path_aliases?: string[];
   /** Tunnel settings for laptops/desktops with no public IP. */
-  tunnel?: { provider: 'cloudflare' | 'pinggy' | 'localhostrun' | 'auto'; auto_start: boolean; preferred_provider?: 'cloudflare' | 'pinggy' | 'localhostrun'; last_url?: string };
+  tunnel?: {
+    provider: TunnelProviderName | 'auto';
+    auto_start: boolean;
+    preferred_provider?: TunnelProviderName;
+    last_url?: string;
+  };
   /** Direct public HTTP fallback. Uses only high dynamic ports; never common service ports. */
   direct_http?: { enabled: boolean; port?: number };
   /** Optional outbound webhooks fired on audit events (v3). */

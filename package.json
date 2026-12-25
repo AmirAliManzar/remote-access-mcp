@@ -17,11 +17,14 @@
     "README.ar.md",
     "LICENSE",
     "install.sh",
+    "install.ps1",
     "AGENTS.md",
     "SECURITY.md",
     "CHANGELOG.md",
     "CONTRIBUTING.md",
-    "docs/ai"
+    "docs/ai",
+    "docs/stable-url-tailscale.md",
+    "docs/stable-url-tailscale.fa.md"
   ],
   "engines": {
     "node": ">=18"

@@ -2,10 +2,12 @@ import { describe, it, expect } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import {
   platform, isWindows, isMac, isLinux, which, dataDir,
-  normalizePathForCompare, shellCommand, childEnv, platformLabel,
+  normalizePathForCompare, platformLabel, isMainModule,
 } from '../src/core/platform.js';
+import { childEnv, prepareShellInvocation, resolveShell } from '../src/core/shell.js';
 import { isPathAllowed, resolveReal, type PolicyConfig } from '../src/core/policy.js';
 
 describe('platform layer', () => {
@@ -16,12 +18,18 @@ describe('platform layer', () => {
   });
 
   it('picks a shell appropriate for the platform', () => {
-    const { file, args } = shellCommand('echo hi');
-    if (isWindows()) {
-      expect(['pwsh', 'powershell', 'cmd.exe']).toContain(file);
-    } else {
-      expect(['bash', 'sh']).toContain(file);
-      expect(args).toContain('echo hi');
+    const invocation = prepareShellInvocation(resolveShell('auto'), 'echo hi');
+    try {
+      const { file, args } = invocation;
+      const shellName = path.basename(file).replace(/\.exe$/i, '').toLowerCase();
+      if (isWindows()) {
+        expect(['pwsh', 'powershell', 'cmd']).toContain(shellName);
+      } else {
+        expect(['bash', 'zsh', 'sh', 'dash', 'ksh', 'fish']).toContain(shellName);
+        expect(args).toContain('echo hi');
+      }
+    } finally {
+      invocation.cleanup();
     }
   });
 
@@ -41,6 +49,17 @@ describe('platform layer', () => {
 
   it('platformLabel is human readable', () => {
     expect(platformLabel()).toContain(platform());
+  });
+
+  it('detects a direct entrypoint using real paths regardless of URL encoding or Windows separators', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp main '));
+    const entry = path.join(tmp, 'run.js');
+    fs.writeFileSync(entry, '');
+    const href = pathToFileURL(entry).href;
+    expect(isMainModule(href, entry)).toBe(true);
+    expect(isMainModule(href, path.join(tmp, 'other.js'))).toBe(false);
+    expect(isMainModule(href, undefined)).toBe(false);
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 });
 

@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { dataDir } from '../src/core/platform.js';
 import { AuditLog } from '../src/core/audit.js';
+import { isolatedEnv } from './helpers.js';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-monitoring-'));
-process.env.HOME = home;
-delete process.env.XDG_CONFIG_HOME;
+Object.assign(process.env, isolatedEnv(home));
 
 beforeEach(() => fs.rmSync(dataDir(), { recursive: true, force: true }));
 afterAll(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -24,6 +24,6 @@ describe('persistent health watcher storage', () => {
     const script = `import fs from 'node:fs'; const p=process.env.FILE; const r=JSON.parse(fs.readFileSync(p,'utf8')); console.log(JSON.stringify(r[0]));`;
     const { stdout } = await exec(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, FILE: file } });
     expect(JSON.parse(stdout)).toMatchObject({ id: row.id, tokenFingerprint: row.tokenFingerprint, intervalSeconds: 60 });
-    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 });

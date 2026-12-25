@@ -13,8 +13,11 @@ src/
 │   ├── audit.ts             # JSONL hash-chain audit log + redaction
 │   ├── crypto.ts            # timing-safe token compare
 │   ├── rate-limit.ts        # token-bucket per token
-│   ├── platform.ts          # OS detection, shells, dataDir, runtime state
+│   ├── platform.ts          # OS detection, which(), dataDir, runtime state
+│   ├── shell.ts             # explicit shell selection/argv, UTF-8, process-tree cleanup
 │   ├── tunnel.ts            # cloudflared quick-tunnel lifecycle
+│   ├── tunnel-types.ts      # ephemeral vs stable provider names/policy
+│   ├── tailscale.ts         # Funnel/Serve exposure, ownership marker, safe cleanup
 │   ├── webhooks.ts          # fire-and-forget event notifications
 │   └── context.ts           # ConfigWatcher (hot-reload) + ToolContext
 ├── server/
@@ -93,14 +96,52 @@ would clobber a server's real `public_host` the moment someone ran
 
 ## Cross-platform layer
 
-`core/platform.ts` normalizes: which shell (`bash -lc` / `pwsh` / `cmd.exe`),
-where data lives, how paths compare (case-insensitive on Win/mac),
-`which()`, `hasSystemd()`. Tools call `shellCommand()` instead of hardcoding
-bash — Windows compat lives or dies here.
+`core/platform.ts` normalizes OS predicates, executable lookup (`which`),
+data locations, path comparison (case-insensitive on Win/mac), and service
+manager detection. `core/shell.ts` owns command execution for `run_command`,
+background jobs, and scheduled jobs:
+
+- `resolveShell()` maps `auto` to `bash → zsh → sh → dash → ksh → fish` on
+  POSIX and `pwsh → powershell → cmd` on Windows. Explicit choices never
+  silently fall back.
+- `buildShellInvocation()` uses native flags (`-lc` for bash/zsh/fish, `-c` for
+  sh/dash/ksh), PowerShell UTF-16LE `-EncodedCommand` with UTF-8 output and
+  exit-code preservation, and cmd.exe via a private UTF-8 batch file that
+  switches to code page 65001 and is cleaned up after the child closes.
+- `isMainModule()` in `core/platform.ts` compares real filesystem paths, not
+  `import.meta.url` strings, so direct `dist/server/run.js` launches work on
+  Windows and in paths containing spaces.
+- `executeShell()` runs without Node `shell:true`, collects bounded byte
+  buffers, reports real exit status, and owns a process group on POSIX;
+  Windows uses `taskkill /T /F`. This prevents grandchildren holding pipes
+  open after timeout/cancel.
+- Approvals bind command + cwd + requested shell (`core/approvals.ts`).
+
+Platform integration tests live in `tests/shell-runtime.test.ts` (real shells)
+and `tests/shell-tool.test.ts` (MCP end-to-end). They skip shells not installed
+on the current host; CI installs/runs them on Linux, macOS, and Windows.
+
+## Stable tunnel lifecycle (Tailscale)
+
+`tailscale`/`--stable` uses public Funnel; `tailscale-serve` is private to the
+tailnet. `core/tailscale.ts` locates the CLI (including macOS app bundle and
+Windows Program Files), parses `status --json` and Serve status, then either
+installs a background mapping, reuses an identical operator-managed mapping
+read-only, or refuses a conflict. It never calls `reset`.
+
+For a mapping it creates, it writes `dataDir()/tailscale/ownership.json` and
+removes only that mapping with `funnel|serve --https=<port> off` on clean stop.
+`TunnelHandle.child` is nullable for daemon-backed providers and `stable:true`
+tells `server/run.ts` to reconcile in place; ephemeral auto-recovery still
+rotates among Cloudflare/Pinggy/localhost.run/NPort. See
+[`stable-url-tailscale.md`](../stable-url-tailscale.md) for operator steps and
+the live-tailnet verification checklist.
 
 ## Service installers
 
 `ramcp service install` writes a systemd unit (Linux), a launchd plist
 (macOS, per-user, no sudo), or a schtasks entry (Windows, logon trigger).
-The unit points at `dist/server/run.js` under the *global npm* install path —
-`ramcp upgrade` rewrites nothing but must restart the right manager per OS.
+The unit/plist/task points at `dist/server/run.js` under the global npm install
+path. `service install --tunnel --stable [--provider P] [--tailscale-port P]`
+passes the same runtime flags used in the foreground. Paths are quoted for
+systemd and XML-escaped for launchd. `ramcp upgrade` restarts the right manager.

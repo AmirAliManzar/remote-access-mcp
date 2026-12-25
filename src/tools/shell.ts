@@ -5,7 +5,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { assertToolPermitted, assertCommandPolicy } from '../core/policy.js';
 import { AuditLog } from '../core/audit.js';
 import { requestApproval, getApproval, decideApproval, consumeApproval } from '../core/approvals.js';
-import { shellCommand, childEnv, isWindows } from '../core/platform.js';
+import { isWindows } from '../core/platform.js';
+import { SHELL_NAMES, executeShell } from '../core/shell.js';
 import type { ToolContext } from '../core/context.js';
 
 const exec = promisify(execFile);
@@ -23,15 +24,16 @@ export function registerShellTools(server: McpServer, ctx: ToolContext): void {
   // ---- run_command -------------------------------------------------------
   server.registerTool('run_command',
     {
-      description: 'Execute a shell command (bash/sh on POSIX, PowerShell/cmd on Windows). Requires shell enabled. 120s default timeout.',
+      description: 'Execute a command with a selected shell. shell:"auto" prefers bash/zsh/sh on POSIX and PowerShell/cmd on Windows; pass shell explicitly for fish, zsh, bash, pwsh, powershell, cmd, etc. Shell syntax is shell-specific. Requires shell enabled; 120s default timeout.',
       inputSchema: {
         command: z.string().describe('Command line to run'),
         cwd: z.string().optional().describe('Working directory (policy-checked when local)'),
-        timeout_ms: z.number().optional().default(120_000).describe('Timeout in ms (max 600000)'),
+        shell: z.enum(SHELL_NAMES).optional().default('auto').describe('Shell to execute with: auto, bash, zsh, fish, sh, dash, ksh, pwsh, powershell, cmd (availability depends on platform)'),
+        timeout_ms: z.number().int().min(1000).max(600_000).optional().default(120_000).describe('Timeout in ms (1000–600000)'),
         approval_id: z.string().optional().describe('Approval id previously approved by an authorized operator'),
       },
     },
-    async ({ command, cwd, timeout_ms, approval_id }) => {
+    async ({ command, cwd, shell, timeout_ms, approval_id }) => {
       if (!ctx.token.shell_enabled) {
         return { content: [{ type: 'text', text: 'Shell execution is disabled for this token. Enable with `ramcp policy shell on`.' }], isError: true };
       }
@@ -39,37 +41,48 @@ export function registerShellTools(server: McpServer, ctx: ToolContext): void {
       const tokenId = AuditLog.fingerprint(ctx.token.token);
       const approval = approval_id ? getApproval(approval_id, tokenId) : undefined;
       if (ctx.token.approval_mode === 'approval-required') {
-        if (!approval || approval.status !== 'approved' || approval.command !== command || approval.cwd !== cwd) {
-          const pending = requestApproval(tokenId, command, cwd);
+        if (!approval || approval.status !== 'approved' || approval.command !== command || approval.cwd !== cwd || (approval.shell || 'auto') !== shell) {
+          const pending = requestApproval(tokenId, command, cwd, shell);
           return { content: [{ type: 'text', text: `Approval required. Ask an authorized operator to approve approval_id=${pending.id}, then retry with approval_id.` }], isError: true };
         }
-        if (!consumeApproval(approval.id, tokenId, command, cwd)) {
-          return { content: [{ type: 'text', text: 'Approval is invalid, already consumed, or does not match this exact command/cwd.' }], isError: true };
+        if (!consumeApproval(approval.id, tokenId, command, cwd, shell)) {
+          return { content: [{ type: 'text', text: 'Approval is invalid, already consumed, or does not match this exact command/cwd/shell.' }], isError: true };
         }
       }
       assertCommandPolicy({ command_allowlist: ctx.token.command_allowlist, approval_mode: 'auto' }, command, true);
       const timeout = Math.min(timeout_ms, 600_000);
-      const { file, args } = shellCommand(command);
       try {
-        const { stdout, stderr } = await exec(file, args, {
+        const result = await executeShell(command, {
+          shell,
           cwd: cwd || undefined,
-          timeout,
+          timeoutMs: timeout,
           maxBuffer: 10 * 1024 * 1024,
-          env: childEnv(),
-          windowsHide: true,
         });
+        const { stdout, stderr, exitCode, timedOut, signal, truncated } = result;
         let out = '';
         if (stdout) out += stdout;
         if (stderr) out += (out ? '\n--- stderr ---\n' : '') + stderr;
-        if (!out) out = '(no output)';
-        return { content: [{ type: 'text', text: out.slice(0, MAX_OUTPUT) }] };
+        let notice = '';
+        if (timedOut) notice = `Command timed out after ${Math.round(timeout / 1000)}s using ${result.shell}.\n`;
+        else if (exitCode !== 0) {
+          notice = exitCode === null
+            ? `Command terminated by signal ${signal || 'unknown'} using ${result.shell}.\n`
+            : `Command exited with code ${exitCode} using ${result.shell}.\n`;
+        }
+        if (truncated) notice += 'Output exceeded the 10 MB safety cap and was cut off.\n';
+        let text = notice + (out || (notice ? '' : '(no output)'));
+        if (text.length > MAX_OUTPUT) {
+          const omitted = text.length - MAX_OUTPUT;
+          const marker = `\n… [output truncated; ${omitted} characters omitted]`;
+          // Reserve room for the marker so a downstream context-budget pass
+          // cannot leave a success-looking wall of output with no indication
+          // that the tail was cut.
+          text = text.slice(0, Math.max(0, MAX_OUTPUT - marker.length)) + marker;
+        }
+        if (exitCode !== 0) return { content: [{ type: 'text', text }], isError: true };
+        return { content: [{ type: 'text', text }] };
       } catch (e: any) {
-        const msg = [
-          e.message || 'command failed',
-          e.stdout ? `\n--- stdout ---\n${e.stdout}` : '',
-          e.stderr ? `\n--- stderr ---\n${e.stderr}` : '',
-        ].filter(Boolean).join('');
-        return { content: [{ type: 'text', text: msg.slice(0, MAX_OUTPUT) }], isError: true };
+        return { content: [{ type: 'text', text: e?.message || 'command failed' }], isError: true };
       }
     });
 
@@ -97,10 +110,10 @@ export function registerShellTools(server: McpServer, ctx: ToolContext): void {
       assertToolPermitted({ tool: 'process_list', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
       try {
         if (isWindows()) {
-          const { file, args } = shellCommand(
-            'Get-Process | Sort-Object -Property CPU -Descending | Select-Object -First 40 Id,ProcessName,CPU,WS | Format-Table -AutoSize | Out-String -Width 200'
+          const { stdout } = await executeShell(
+            'Get-Process | Sort-Object -Property CPU -Descending | Select-Object -First 40 Id,ProcessName,CPU,WS | Format-Table -AutoSize | Out-String -Width 200',
+            { maxBuffer: 8 * 1024 * 1024 },
           );
-          const { stdout } = await exec(file, args, { maxBuffer: 8 * 1024 * 1024, env: childEnv(), windowsHide: true });
           return { content: [{ type: 'text', text: stdout.slice(0, MAX_OUTPUT) }] };
         }
         const { stdout } = await exec('ps', ['axo', 'pid,ppid,user,%cpu,%mem,comm', '--sort=-%cpu']);

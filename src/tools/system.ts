@@ -4,7 +4,8 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { assertToolPermitted } from '../core/policy.js';
-import { isWindows, shellCommand, childEnv, platformLabel } from '../core/platform.js';
+import { isWindows, platformLabel } from '../core/platform.js';
+import { describeShells, executeShell } from '../core/shell.js';
 import type { ToolContext } from '../core/context.js';
 
 const exec = promisify(execFile);
@@ -19,6 +20,7 @@ export function registerSystemTools(server: McpServer, ctx: ToolContext): void {
     async () => {
       assertToolPermitted({ tool: 'system_info', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
       const cpus = os.cpus();
+      const shells = describeShells();
       const out = [
         `hostname: ${os.hostname()}`,
         `platform: ${platformLabel()}`,
@@ -29,6 +31,8 @@ export function registerSystemTools(server: McpServer, ctx: ToolContext): void {
         `loadavg: ${isWindows() ? '(n/a on Windows)' : os.loadavg().map(n => n.toFixed(2)).join(' ')}`,
         `user: ${os.userInfo().username}`,
         `node: ${process.version}`,
+        `default_shell: ${shells.defaultShell || 'none'}`,
+        `available_shells: ${shells.available.join(', ') || 'none'}`,
       ].join('\n');
       return { content: [{ type: 'text', text: out }] };
     });
@@ -43,12 +47,11 @@ export function registerSystemTools(server: McpServer, ctx: ToolContext): void {
       assertToolPermitted({ tool: 'disk_usage', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
       try {
         if (isWindows()) {
-          const { file, args } = shellCommand(
+          const { stdout } = await executeShell(
             'Get-Volume | Where-Object DriveLetter | Select-Object DriveLetter,FileSystemLabel,' +
             '@{n="SizeGB";e={[math]::Round($_.Size/1GB,1)}},' +
             '@{n="FreeGB";e={[math]::Round($_.SizeRemaining/1GB,1)}} | Format-Table -AutoSize | Out-String -Width 200'
           );
-          const { stdout } = await exec(file, args, { env: childEnv(), windowsHide: true });
           return { content: [{ type: 'text', text: stdout }] };
         }
         const args = ['-h'];
