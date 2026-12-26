@@ -145,3 +145,13 @@ The unit/plist/task points at `dist/server/run.js` under the global npm install
 path. `service install --tunnel --stable [--provider P] [--tailscale-port P]`
 passes the same runtime flags used in the foreground. Paths are quoted for
 systemd and XML-escaped for launchd. `ramcp upgrade` restarts the right manager.
+
+
+## v5.0.0 security and operator changes
+
+- `core/network-guard.ts` centralizes SSRF validation, DNS pinning and manual redirect handling for HTTP tools; browser routes are validated asynchronously.
+- Gateway config reload closes existing stateful/legacy sessions so changed policy is not hidden behind a cached tool server. `runServer` uses live gateway state for read-only and tunnel persistence instead of saving a stale startup snapshot.
+- `tools/schedule.ts` tasks carry an owner fingerprint; due execution revalidates live owner policy and writes `scheduled_execution` audit entries. Background/parallel execution is refused for approval-required tokens.
+- Git tool exposes read-only inspection without shell and local write verbs only with shell enabled; approvals are decided by operator CLI or admin/deployer roles.
+- TUI launches gateway/tunnel processes detached and reports readiness/log tail; service detection is cross-platform and reads the user's config when invoked through sudo on systemd.
+- Runtime floor is Node >=22.12 (better-sqlite3 12.11 with prebuilt binary install, Vitest 5, refreshed MCP SDK/Express/Zod). `npm audit` including dev reports zero advisories at release.

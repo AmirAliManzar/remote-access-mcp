@@ -11,7 +11,7 @@ orchestration on top of these shapes.
 2. Keep low-level tools available while exposing higher-level capabilities.
 3. Make mutation explicit, policy-checked, verifiable, and recoverable.
 4. Make long-running work resumable rather than dependent on one request.
-5. Keep existing MCP transport, per-request policy isolation, and Node 18
+5. Keep existing MCP transport, per-request policy isolation, and Node 22
    support intact.
 
 ## Layers
@@ -109,7 +109,7 @@ A completed or cancelled task is terminal.
   token revocation depend on fresh registration.
 - Codebase Memory remains project-isolated under its dedicated RAMCP runtime;
   no future agent layer may reuse another service's Codebase Memory state.
-- Node >=18 remains supported unless a future major release explicitly
+- Node >=22.12 is required as of v5.0.0; a future change to the floor must be explicit
   changes the support policy.
 - No automatic push/publish is part of an implementation phase.
 

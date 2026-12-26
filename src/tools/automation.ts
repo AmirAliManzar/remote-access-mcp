@@ -7,7 +7,7 @@ import { createRule, deleteRule, setRuleEnabled, tokenRules, type AutomationCond
 
 const fp = (ctx: ToolContext) => AuditLog.fingerprint(ctx.token.token);
 const condition = z.object({ field: z.string().min(1).max(64), op: z.enum(['equals','not_equals','contains','gt','gte','lt','lte']), value: z.union([z.string(), z.number(), z.boolean()]) });
-const action = z.object({ tool: z.string().min(1).max(100), args: z.record(z.unknown()).default({}) });
+const action = z.object({ tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).default({}) });
 const FORBIDDEN_ACTIONS = new Set(['automation_create','automation_list','automation_enable','automation_delete','automation_trigger','automation_status','approval_decide','plugin_install','plugin_remove']);
 
 export function registerAutomationTools(server: McpServer, ctx: ToolContext): void {
@@ -49,13 +49,16 @@ export function registerAutomationTools(server: McpServer, ctx: ToolContext): vo
     return setRuleEnabled(fp(ctx), id, enabled) ? { content: [{ type: 'text', text: `${enabled ? 'Enabled' : 'Disabled'} ${id}` }] } : { content: [{ type: 'text', text: 'Automation not found.' }], isError: true };
   });
 
-  server.registerTool('automation_trigger', { description: 'Manually trigger an owned automation rule after evaluating its conditions.', inputSchema: { id: z.string().uuid(), data: z.record(z.unknown()).default({}) } }, async ({ id, data }) => {
+  server.registerTool('automation_trigger', { description: 'Manually trigger an owned automation rule after evaluating its conditions.', inputSchema: { id: z.string().uuid(), data: z.record(z.string(), z.unknown()).default({}) } }, async ({ id, data }) => {
     assertToolPermitted({ tool: 'automation_trigger', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
     const rule = tokenRules(fp(ctx)).find(r => r.id === id);
     if (!rule) return { content: [{ type: 'text', text: 'Automation not found.' }], isError: true };
     if (ctx.readOnly) return { content: [{ type: 'text', text: 'Read-only mode: automation execution refused.' }], isError: true };
     if (rule.actions.some(a => FORBIDDEN_ACTIONS.has(a.tool))) return { content: [{ type: 'text', text: 'Automation contains a forbidden action.' }], isError: true };
-    const event = { type: rule.trigger.type, tool: rule.trigger.tool, data, tokenFingerprint: fp(ctx), ts: Date.now(), origin: 'external' as const, depth: 0 };
+    const eventType = rule.trigger.type === 'health'
+      ? (rule.trigger.event || 'health.sample')
+      : rule.trigger.type === 'file' ? 'file.change' : (rule.trigger.event || rule.trigger.type);
+    const event = { type: eventType, tool: rule.trigger.tool, data, tokenFingerprint: fp(ctx), ts: Date.now(), origin: 'external' as const, depth: 0, manual: true };
     const { dispatchAutomationEvent } = await import('../core/automation-engine.js');
     await dispatchAutomationEvent(event, async (_r, action) => {
       if (FORBIDDEN_ACTIONS.has(action.tool)) throw new Error('Forbidden automation action');

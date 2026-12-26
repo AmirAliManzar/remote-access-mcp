@@ -60,7 +60,7 @@ export function registerPackageTools(server: McpServer, ctx: ToolContext): void 
     {
       description: 'Install a package using the platform manager (apt/brew/winget/choco) or npm -g for scoped names.',
       inputSchema: {
-        name: z.string().regex(/^[a-zA-Z0-9@/._+\-]+$/).describe('Package name'),
+        name: z.string().regex(/^(?:@[a-zA-Z0-9][a-zA-Z0-9._-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._+-]*$/).describe('Package name'),
         kind: z.enum(['auto', 'system', 'npm']).optional().default('auto').describe('Which manager family'),
       },
     },
@@ -92,7 +92,7 @@ export function registerPackageTools(server: McpServer, ctx: ToolContext): void 
     {
       description: 'Remove a package. Refuses packages the gateway itself depends on.',
       inputSchema: {
-        name: z.string().regex(/^[a-zA-Z0-9@/._+\-]+$/),
+        name: z.string().regex(/^(?:@[a-zA-Z0-9][a-zA-Z0-9._-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._+-]*$/),
         kind: z.enum(['auto', 'system', 'npm']).optional().default('auto'),
       },
     },

@@ -26,9 +26,18 @@ export function registerOpsTools(server: McpServer, ctx: ToolContext): void {
       assertToolPermitted({ tool: 'environment_inspect', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
       const lines: string[] = [];
       for (const [k, v] of Object.entries(process.env)) {
-        const masked = /pass|secret|token|key|auth|credential/i.test(k)
-          ? '[MASKED]'
-          : (v || '').length > 120 ? (v || '').slice(0, 120) + '…' : v;
+        let masked: string;
+        if (/pass|secret|token|key|auth|credential/i.test(k)) {
+          masked = '[MASKED]';
+        } else {
+          masked = v || '';
+          // Connection strings carry credentials in the value, not the key
+          // (DATABASE_URL, REDIS_URL, SENTRY_DSN, …). Hide userinfo and
+          // signed query parameters before truncating.
+          masked = masked.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1[MASKED]@');
+          masked = masked.replace(/([?&](?:token|key|api_key|apikey|access_token|secret|password|passwd|auth|signature|sig)=)[^&#\s]+/gi, '$1[MASKED]');
+          if (masked.length > 120) masked = masked.slice(0, 120) + '…';
+        }
         lines.push(`${k}=${masked}`);
       }
       return { content: [{ type: 'text', text: lines.sort().join('\n') }] };

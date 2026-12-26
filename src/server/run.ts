@@ -4,9 +4,9 @@ import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadLiveConfig } from '../core/config.js';
+import { loadConfig, tryLoadConfig, saveConfig, type RamcpConfig } from '../core/config.js';
 import { buildApp } from './app.js';
-import { startScheduler } from '../tools/schedule.js';
+import { startScheduler, scheduledTaskDenial } from '../tools/schedule.js';
 import { platformLabel, writeRuntimeState, clearRuntimeState, dataDir, isMainModule } from '../core/platform.js';
 import { executeShell } from '../core/shell.js';
 import { type TunnelHandle } from '../core/tunnel.js';
@@ -20,6 +20,61 @@ import { startAutomationEngine } from '../core/automation-engine.js';
 const exec = promisify(execFile);
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
+
+/** Persist only runtime tunnel/direct settings against the latest on-disk config. */
+function updateStoredRuntime(update: (fresh: RamcpConfig) => void): void {
+  try {
+    const fresh = loadConfig();
+    update(fresh);
+    saveConfig(fresh);
+  } catch { /* runtime link persistence is best effort */ }
+}
+
+/** Parse flags used by directly launched services (`node dist/server/run.js ...`). */
+export function parseDirectServerArgs(argv: string[]): {
+  host?: string; port?: number; readOnly?: boolean; tunnel?: boolean;
+  tunnelProvider?: TunnelProviderName | 'auto'; direct?: boolean; directPort?: number;
+  debug?: boolean; tailscaleHttpsPort?: number;
+} {
+  const opts: ReturnType<typeof parseDirectServerArgs> = {};
+  const value = (i: number, flag: string): [string, number] => {
+    if (i + 1 >= argv.length) throw new Error(`${flag} requires a value`);
+    return [argv[i + 1], i + 2];
+  };
+  for (let i = 0; i < argv.length;) {
+    const arg = argv[i];
+    const inline = arg.startsWith('--') && arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : undefined;
+    const name = inline === undefined ? arg : arg.slice(0, arg.indexOf('='));
+    const take = (): [string, number] => inline !== undefined ? [inline, i + 1] : value(i, name);
+    if (name === '--tunnel') { opts.tunnel = true; i += inline !== undefined ? 1 : 1; }
+    else if (name === '--stable') {
+      if (opts.tunnelProvider && opts.tunnelProvider !== 'tailscale') throw new Error('--stable conflicts with a different --provider');
+      opts.tunnel = true; opts.tunnelProvider = 'tailscale'; i++;
+    } else if (name === '--direct') { opts.direct = true; i++; }
+    else if (name === '--read-only') { opts.readOnly = true; i++; }
+    else if (name === '--debug') { opts.debug = true; i++; }
+    else if (name === '--provider') {
+      const [raw, next] = take();
+      if (raw !== 'auto' && !isTunnelProviderName(raw)) throw new Error(`Unknown tunnel provider "${raw}"`);
+      opts.tunnelProvider = raw; opts.tunnel = true; i = next;
+    } else if (name === '--tailscale-port' || name === '--port' || name === '--direct-port') {
+      const [raw, next] = take();
+      const port = Number(raw);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid ${name} value "${raw}"`);
+      if (name === '--tailscale-port') opts.tailscaleHttpsPort = port;
+      else if (name === '--port') opts.port = port;
+      else opts.directPort = port;
+      i = next;
+    } else if (name === '--host') {
+      const [raw, next] = take();
+      if (!raw.trim()) throw new Error('--host requires a value');
+      opts.host = raw; i = next;
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return opts;
+}
 
 export function getTunnelRecoveryOrder(failedProvider?: TunnelProviderName, preferred?: TunnelProviderName): TunnelProviderName[] {
   // Stable providers are reconciled in place and must never rotate to a
@@ -55,37 +110,64 @@ export async function runServer(opts: {
   debug?: boolean;
   tailscaleHttpsPort?: number;
 } = {}): Promise<void> {
-  const cfg = loadLiveConfig();
+  if (!tryLoadConfig() && !process.env.RAMCP_TOKEN && !process.env.DANA_AUTH_TOKEN) {
+    console.error('Remote Access MCP is not initialized. Run `ramcp init` first.');
+    process.exit(1);
+  }
+  const { app, state } = buildApp();
+  const cfg = state.cfg;
   if (!cfg.tokens.length) {
     console.error('No tokens configured. Run `ramcp init` first.');
     process.exit(1);
   }
-  const host = opts.host || cfg.host;
-  const port = opts.port || cfg.port;
-  if (opts.readOnly) cfg.read_only = true;
+  const host = opts.host ?? cfg.host;
+  const port = opts.port ?? cfg.port;
+  const forceReadOnly = opts.readOnly === true;
+  if (forceReadOnly) state.cfg.read_only = true;
+  const refreshLiveState = (): RamcpConfig => {
+    state.reload();
+    if (forceReadOnly) state.cfg.read_only = true;
+    return state.cfg;
+  };
 
-  const { app, state } = buildApp();
-
-  // Scheduled-task ticker: runs commands with the platform's shell.
+  // Scheduled-task ticker. Ownership, scopes, shell opt-in, read-only,
+  // command allowlist and approval mode are evaluated against the live config
+  // at execution time; ownerless legacy rows are never executed.
   const scheduler = startScheduler(async (task) => {
-    console.log(`[scheduler] ${task.id}: ${task.command}`);
+    const started = Date.now();
+    const live = refreshLiveState();
+    const record = (ok: boolean, error?: string) => {
+      try {
+        state.audit?.record({
+          ts: started, token_fingerprint: task.ownerFingerprint || 'unowned', tool: 'scheduled_execution',
+          args_json: JSON.stringify({ task_id: task.id, shell: task.shell || 'auto' }),
+          ok: ok ? 1 : 0, is_error: ok ? 0 : 1, duration_ms: Date.now() - started,
+        });
+      } catch { /* audit is best-effort here; the scheduled action still reports errors to logs */ }
+      if (!ok) console.error(`[scheduler] ${task.id} denied/failed: ${error || 'unknown error'}`);
+    };
+    console.log(`[scheduler] ${task.id} (owner ${task.ownerFingerprint?.slice(0, 8)})`);
     try {
+      const denial = scheduledTaskDenial(task, live);
+      if (denial) { record(false, denial); return; }
       const result = await executeShell(task.command, { shell: task.shell || 'auto', timeoutMs: 300_000 });
-      if (result.exitCode !== 0) throw new Error(`exit code ${result.exitCode ?? 'null'}${result.stderr ? `: ${result.stderr.slice(-500)}` : ''}`);
+      if (result.exitCode !== 0 || result.timedOut) throw new Error(`exit code ${result.exitCode ?? 'null'}${result.stderr ? `: ${result.stderr.slice(-500)}` : ''}`);
+      record(true);
     } catch (e: any) {
-      console.error(`[scheduler] ${task.id} failed:`, e.message);
+      record(false, e?.message || String(e));
     }
   });
   scheduler.unref();
 
   const automation = startAutomationEngine(async (rule, action) => {
     console.log(`[automation] ${rule.id}: ${action.tool}`);
-    const owner = cfg.tokens.find(t => AuditLog.fingerprint(t.token) === rule.tokenFingerprint);
+    const live = refreshLiveState();
+    const owner = live.tokens.find(t => AuditLog.fingerprint(t.token) === rule.tokenFingerprint);
     if (!owner) throw new Error('Automation owner token no longer exists');
-    if (cfg.read_only || owner.read_only) throw new Error('Automation blocked by read-only policy');
+    if (live.read_only || owner.read_only) throw new Error('Automation blocked by read-only policy');
     if (!state.automationInvoke) throw new Error('Automation executor is unavailable');
     await state.automationInvoke(owner, action.tool, action.args, 1);
-  }, cfg);
+  }, state.cfg);
   automation.unref();
 
   const httpServer = createServer(app);
@@ -93,6 +175,13 @@ export async function runServer(opts: {
   let directPort: number | undefined;
   let tunnel: TunnelHandle | null = null;
   let tunnelFailed = false;
+  // Install a minimal signal handler before runtime.json becomes visible.
+  // Otherwise a supervisor (or the runtime-state test) can observe readiness
+  // and send SIGTERM in the tiny window before the full shutdown handler is
+  // registered, causing Node's default signal termination to skip cleanup.
+  const earlySignal = () => { clearRuntimeState(); process.exit(0); };
+  process.once('SIGINT', earlySignal);
+  process.once('SIGTERM', earlySignal);
 
   await new Promise<void>((resolve) => httpServer.listen(port, host, () => resolve()));
 
@@ -132,7 +221,10 @@ export async function runServer(opts: {
         preferred_provider: tunnel.provider as TunnelProviderName,
         last_url: tunnel.url,
       };
-      try { const { saveConfig } = await import('../core/config.js'); saveConfig(cfg); } catch { /* runtime link persistence is best effort */ }
+      const selected = { provider: configured as TunnelProviderName | 'auto', preferred_provider: tunnel.provider as TunnelProviderName, last_url: tunnel.url };
+      updateStoredRuntime((fresh) => {
+        fresh.tunnel = { ...(fresh.tunnel || { provider: 'cloudflare' as const, auto_start: false }), ...selected };
+      });
       writeRuntimeState({ pid: process.pid, tunnel_url: tunnel.url, tunnel_provider: tunnel.provider, host, port, started: new Date().toISOString() });
       console.log(`\npublic URL: ${tunnel.url}${cfg.mcp_path}`);
       console.log(`connector:  ${tunnel.url}/${cfg.tokens[0].token}${cfg.mcp_path}`);
@@ -273,7 +365,10 @@ export async function runServer(opts: {
         tunnel = recovered;
         monitoredProvider = recovered.provider as TunnelProviderName;
         cfg.tunnel = { ...(cfg.tunnel || { provider: recovered.provider as any, auto_start: false }), preferred_provider: recovered.provider as any, last_url: recovered.url };
-        try { const { saveConfig } = await import('../core/config.js'); saveConfig(cfg); } catch {}
+        const recoveredSettings = { preferred_provider: recovered.provider as TunnelProviderName, last_url: recovered.url };
+        updateStoredRuntime((fresh) => {
+          fresh.tunnel = { ...(fresh.tunnel || { provider: recovered.provider as TunnelProviderName, auto_start: false }), ...recoveredSettings };
+        });
         writeRuntimeState({ pid: process.pid, tunnel_url: recovered.url, tunnel_provider: recovered.provider, host, port, started: new Date().toISOString() });
         console.log(`[tunnel] recovered: ${recovered.provider} → ${recovered.url}${cfg.mcp_path}`);
         consecutiveFailures = 0;
@@ -296,7 +391,7 @@ export async function runServer(opts: {
       });
       await allowDirectPort(directPort);
       cfg.direct_http = { enabled: false, port: directPort };
-      try { const { saveConfig } = await import('../core/config.js'); saveConfig(cfg); } catch { /* best effort */ }
+      updateStoredRuntime((fresh) => { fresh.direct_http = { enabled: false, port: directPort }; });
       const ipv4 = getPublicIPv4();
       const directUrl = ipv4 ? `http://${ipv4}:${directPort}` : `http://<server-ipv4>:${directPort}`;
       writeRuntimeState({ pid: process.pid, tunnel_url: tunnel?.url, tunnel_provider: tunnel?.provider, direct_url: directUrl, direct_port: directPort, host, port, started: new Date().toISOString() });
@@ -336,6 +431,8 @@ export async function runServer(opts: {
     httpServer.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 3000).unref();
   };
+  process.removeListener('SIGINT', earlySignal);
+  process.removeListener('SIGTERM', earlySignal);
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
   // Windows services (schtasks) stop without POSIX signals.
@@ -344,8 +441,6 @@ export async function runServer(opts: {
 
 // Direct execution: `node dist/server/run.js`
 if (isMainModule(import.meta.url)) {
-  runServer({ tunnel: process.argv.includes('--tunnel') }).catch((e) => {
-    console.error(e);
-    process.exit(1);
-  });
+  try { runServer(parseDirectServerArgs(process.argv.slice(2))).catch((e) => { console.error(e); process.exit(1); }); }
+  catch (e: any) { console.error(e?.message || e); process.exit(2); }
 }

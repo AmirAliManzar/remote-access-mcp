@@ -13,7 +13,11 @@ const MAX = 40_000;
 // Whitelist of actions — anything else would let the AI restart
 // the gateway itself or drop into maintenance targets.
 const SERVICE_ACTIONS = ['start', 'stop', 'restart', 'reload', 'status'] as const;
-const PROTECTED_UNITS = /^(remote-access-mcp|ssh|sshd|systemd|networkd|resolved|dbus|WinDefend|Winmgmt|RpcSs|.*\.target)$/i;
+const PROTECTED_UNITS = /^(remote-access-mcp|ssh|sshd|sshguard|systemd(?:-.+)?|networkd|resolved|dbus(?:-.+)?|polkit|login|sudo|windefend|winmgmt|rpcss?|lsass|csrss|samss|services|eventlog|.+\.target)(?:\.service|\.exe)?$/i;
+
+export function isProtectedService(unit: string): boolean {
+  return PROTECTED_UNITS.test(unit.trim());
+}
 
 export function registerServiceTools(server: McpServer, ctx: ToolContext): void {
   const policy = () => ({
@@ -63,13 +67,17 @@ export function registerServiceTools(server: McpServer, ctx: ToolContext): void 
     },
     async ({ unit, action }) => {
       assertToolPermitted({ tool: 'service_action', scopes: ctx.token.scopes, readOnly: ctx.readOnly, policy: policy() });
-      if (PROTECTED_UNITS.test(unit)) {
+      if (isProtectedService(unit)) {
         return { content: [{ type: 'text', text: `Refusing to touch protected service ${unit}.` }], isError: true };
       }
       try {
         if (isWindows()) {
-          const verb = action === 'reload' ? 'Restart' : action.charAt(0).toUpperCase() + action.slice(1);
           const safe = unit.replace(/'/g, '');
+          if (action === 'status') {
+            const { stdout } = await executeShell(`Get-Service -Name '${safe}' -ErrorAction Stop | Select-Object Status,Name,DisplayName,StartType | Format-List | Out-String`);
+            return { content: [{ type: 'text', text: `${unit} status:\n${stdout}`.slice(0, MAX) }] };
+          }
+          const verb = action === 'reload' ? 'Restart' : action.charAt(0).toUpperCase() + action.slice(1);
           const { stdout } = await executeShell(`${verb}-Service -Name '${safe}' -ErrorAction Stop; Get-Service -Name '${safe}' | Select-Object Status,Name | Format-List | Out-String`);
           return { content: [{ type: 'text', text: `${unit} ${action}: ok\n${stdout}`.slice(0, MAX) }] };
         }

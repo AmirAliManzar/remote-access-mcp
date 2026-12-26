@@ -116,17 +116,38 @@ export class AuditLog {
   close(): void { /* no persistent handles — nothing to close */ }
 }
 
-/** Redact values that look like secrets before they reach the audit log. */
+const SENSITIVE_ARG = /pass|secret|token|key|auth|credential|cookie/i;
+
+function redactValue(value: unknown, depth: number, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') return value.length > 300 ? value.slice(0, 300) + '…' : value;
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[Circular]';
+  if (depth >= 8) return '[Max depth]';
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = value.slice(0, 100).map((item) => redactValue(item, depth + 1, seen));
+    if (value.length > 100) out.push(`… +${value.length - 100} more`);
+    seen.delete(value);
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (count >= 100) { out['…'] = 'additional keys omitted'; break; }
+    count++;
+    // Redact by key at every nesting level (headers.Authorization,
+    // actions[].args.password, cookie, api_key, …), not only top-level args.
+    out[key] = SENSITIVE_ARG.test(key) ? '[REDACTED]' : redactValue(item, depth + 1, seen);
+  }
+  seen.delete(value);
+  return out;
+}
+
+/** Redact values that look like secrets at any depth before they reach the audit log. */
 export function redactArgs(args: Record<string, unknown>): string {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(args || {})) {
-    if (/pass|secret|token|key|auth/i.test(k)) {
-      out[k] = '[REDACTED]';
-    } else if (typeof v === 'string' && v.length > 300) {
-      out[k] = v.slice(0, 300) + '…';
-    } else {
-      out[k] = v;
-    }
+    out[k] = SENSITIVE_ARG.test(k) ? '[REDACTED]' : redactValue(v, 1, new WeakSet());
   }
   return JSON.stringify(out);
 }

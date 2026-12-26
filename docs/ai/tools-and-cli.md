@@ -1,7 +1,8 @@
 # Tools & CLI Reference
 
-Complete inventory of what the gateway exposes, as of v3.0.2.
-Counts: **45 built-in tools / 16 suites**. Optional MCP integrations may add additional namespaced tools. CLI commands are documented by group below.
+Inventory of what the gateway exposes in v5.0.0. The installed `ramcp scopes`
+output and MCP `tools/list` are authoritative for a running version.
+Counts: **121 built-in tool registrations / 32 scope groups**. Four MCP resources and four prompts are also listed in resource/prompt scope groups, but are not part of the 121 tool registrations. Optional MCP integrations add namespaced tools (for example Context7). `doctor` checks the environment, not the tool inventory.
 
 Every tool handler runs inside the audit wrapper (app.ts): execution is
 timed, arguments redacted, outcome appended to the hash chain, webhooks
@@ -21,7 +22,9 @@ result — never a 500.
    must be inside an allow-list entry.
 
 Scope groups: `filesystem shell system http git sqlite policy logs services
-packages schedule security project planning formatting documents ops web`.
+packages schedule automation project intelligence security planning ops jobs
+transfer diagnostics monitoring database changes resources prompts plugins
+approvals router integrations browser infrastructure context`.
 (`ramcp scopes` prints them with member tools.)
 
 ## Suites
@@ -49,17 +52,27 @@ packages schedule security project planning formatting documents ops web`.
 cross-platform, no gates (read-only host facts).
 
 ### http (3) — SSRF-guarded
-`http_request` · `port_check` · `web_fetch` — loopback/private/link-local
-(169.254.0.0/16 incl. cloud metadata) refused; IPv4-mapped IPv6 too.
+`http_request` · `port_check` · `web_fetch` — hostname and all DNS answers
+validated, the socket is pinned to the public address, every redirect revalidated,
+HTTPS downgrades and cross-origin credentials stripped. Bracketed IPv6,
+IPv4-mapped/NAT64 forms, loopback/private/link-local/CGNAT/reserved/documentation
+ranges and metadata hostnames are refused.
 
 ### git (1)
-`git` — args validated: verb must match a whitelist (~45 verbs, no
-`upload-pack`/`exec=`), no shell metacharacters in any arg; `repo_path`
-policy-gated.
+`git` — repository inspection (status/log/diff/show/grep/blame/branch/tag listing,
+rev-parse etc.) works without shell. Local write verbs require `shell_enabled`
+and are refused by read-only tokens. Rebasing, bisect-run, config writes, clone,
+worktree, archive, apply, difftool, external diff/textconv and other external
+command/output-path features are rejected here; use `run_command` for those.
+Hooks, fsmonitor, signing and pagers are disabled, inherited `GIT_*` variables
+are removed, arguments are validated and `repo_path` is policy-gated. Network
+git operations are available only through the shell policy.
 
 ### sqlite (2) — policy-gated on db_path
-`sqlite_query` — single statement only, ATTACH/DETACH refused, SELECT/WITH/
-PRAGMA/EXPLAIN return rows, others report changes. `sqlite_schema`.
+`sqlite_query` — exactly one prepared statement (never `exec`), ATTACH/DETACH/
+load_extension and VACUUM INTO refused, multi-statement text rejected, reader
+statements return rows and write statements report real change counts. Database
+queries require a non-read-only token. `sqlite_schema`.
 
 ### logs (3) — policy-gated paths
 `tail_logs` (1MB tail read) · `search_logs` (regex + context) · `journal`
@@ -76,8 +89,13 @@ nodejs/npm/nginx/openssh/systemd/remote-access-mcp.
 
 ### schedule (3)
 `schedule_command` (one-shot ISO time or recurring ≥60s; optional `shell`;
-requires shell token) · `list_scheduled_tasks` · `cancel_scheduled_task`. File-backed
-(`schedule.json`), a 30s in-process ticker executes them.
+requires shell token, enforces command allowlist, rejects approval-required
+tokens) · `list_scheduled_tasks` · `cancel_scheduled_task`. File-backed
+(`schedule.json`), a 30s in-process ticker executes them. Tasks are owned by
+the creator's token fingerprint: listing/cancellation are owner-only and every
+due run revalidates live owner existence/scopes/shell/read-only/allowlist/
+approval mode. Ownerless legacy tasks do not execute. Runs are audited as
+`scheduled_execution`.
 
 ### security (2)
 `secret_scan` — 10 credential patterns (keys, AWS, GitHub, Slack, npm,
@@ -114,7 +132,7 @@ persist via `saveConfig` and hot-reload; they cannot touch other tokens.
 
 ### Transfers / safety
 - `upload_file` / `download_file` — binary-safe transfer with SHA-256
-- `approval_decide` — approve or reject sensitive shell operations
+- `approval_decide` — decide pending shell operations; restricted to `admin`/`deployer` role tokens. Operators normally use `ramcp approvals list|approve|reject`; self-approval by the requesting token is refused.
 - `change_set_begin` / `change_set_add` / `change_set_status` / `change_set_commit` / `change_set_rollback` — managed filesystem change sets; pass `change_set_id` to `write_file`, `edit_file`, and `delete_path` to capture mutations automatically. Rollback tracks missing paths (created later), restores deleted/modified paths, and can resume after partial failure.
 
 ### Diagnostics / data
@@ -134,19 +152,21 @@ persist via `saveConfig` and hot-reload; they cannot touch other tokens.
 |---|---|---|
 | `init` | `--paths a,b` | creates config + default token; re-run safe |
 | `start` | `--tunnel --provider --tailscale-port --read-only --host --port` | foreground |
+| `stop` | — | stops a foreground/detached gateway; refuses when managed service is active |
 | `tunnel` | `--provider auto|localhostrun|cloudflare|pinggy|nport|tailscale|tailscale-serve` · `--stable` · `--tailscale-port` · `--direct` · `--debug` | gateway + URL; `--stable` = Tailscale Funnel; stable mappings reconcile in place; ephemeral providers self-check and auto-rotate |
 | `url` | `[name]` | live tunnel URL wins, else public_host/local |
-| `token` | `add --name --paths --deny --scopes --shell --read-only --rpm --expires` · `list [--json]` · `show [--full]` · `rotate` · `revoke` | last token can't be revoked |
+| `token` | `add --name --paths --deny --scopes --shell --read-only --rpm --expires --role --commands --approval` · `list [--json]` · `show [--full]` · `rotate` · `revoke <id-or-name>` | validates role/rpm/expiry/scopes/approval; revoke requires an explicit selector; last token can't be revoked |
+| `approvals` | `list` · `approve ID` · `reject ID` | operator-side approval queue; bound to exact command/cwd/shell and single-use |
 | `policy` | `allow <p…>` · `deny <p…>` · `shell on/off` · `scopes <groups|all>` (all `--token`) · `readonly on/off` (global) | multi-path, space-separated |
 | `scopes` | — | group → tools map |
 | `audit` | `--tool --since --limit --json` · `chain` | chain verifies hash chain, exit 2 on tamper |
 | `doctor` | — | platform, config, tokens, gateway, service, tunnel, public, audit |
 | `service` | `install [--domain] [--tunnel] [--stable|--provider P] [--tailscale-port P] [--dry-run]` · `uninstall` · `logs [-f]` · `status` | systemd / launchd / schtasks by OS; tunnel flags are passed into the unit/plist/task |
 | `schedule` | `list [--json]` | |
-| `upgrade` | `--dry-run` | npm self-update + right restart per OS |
+| `update` / `upgrade` | `--dry-run` · `--force` | npm update with version comparison and 10s registry timeout; never downgrades unless forced; reports restart failures |
 | `status` | — | incl. live runtime state |
 | `version` / `--version` / `-v` | — | prints package version; used by installers |
-| `config` | `show` · `export [--out]` · `import FILE [--merge]` | export 0600, contains live tokens; merge preserves local identity |
+| `config` | `show` · `export [--out]` · `import FILE [--merge]` | export default `~/ramcp-export.json`, mode 0600, contains live tokens; import validates structure and backs up; merge preserves local identity |
 | `webhook` | `add --url --events` · `list` · `on/off URL` · `remove URL` | events: `tool.error`, `tool.success`, `*` |
 | ~~`fleet`~~ | — | **removed in v3.0.0** — unknown command now |
 
@@ -178,8 +198,8 @@ RAMCP_PUBLIC_HOST RAMCP_SHELL RAMCP_ALLOWED_PATHS RAMCP_DENIED_PATHS`
 
 ### Approvals
 
-Shell approvals are persisted under the data directory, survive gateway restarts, are bound to the exact command, working directory and requested shell, record the approving token fingerprint, and are atomically consumed after one execution. An approval cannot be reused for another command or shell.
+Shell approvals are persisted under the data directory, survive gateway restarts, are bound to the exact command, working directory and requested shell, record the approving token fingerprint, and are atomically consumed after one execution. An approval cannot be reused for another command or shell. The MCP `approval_decide` handler requires an admin/deployer token and checks the approval by ID without scoping it to the requester; operator CLI decisions use `cli-operator`. Background/parallel/scheduled execution is refused under approval-required mode, and scheduled runs re-check live owner policy.
 
 ### Plugins
 
-Installed plugins must explicitly set `trusted: true`. Plugin entrypoints are constrained to remain inside their own plugin directory. Plugins are intentionally a trusted in-process extension point, not a security sandbox; do not install untrusted code.
+Plugins are **not** in-process extensions (see ADR-018). Installation validates a manifest and file tree, rejects symlinks, fingerprints the plugin, and runs it in a separate Node child with filesystem permission constraints; Linux additionally uses a network namespace where available. Plugin `install`/`remove` require an admin-role token (as well as the plugins scope and non-read-only mode). Names are validated as a single path segment before any directory is touched, which prevents traversal names such as `..`. macOS/Windows plugin execution fails closed unless `RAMCP_PLUGIN_UNSANDBOXED=1` is explicitly set. Only an administrator should install local code, and unsandboxed mode is not a security boundary.

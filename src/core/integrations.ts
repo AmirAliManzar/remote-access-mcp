@@ -3,6 +3,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { z } from 'zod';
 
@@ -87,7 +88,7 @@ function zodFromJsonSchema(schema: any): z.ZodTypeAny {
 }
 
 function packageScript(packageName: string, relativeEntry: string): string {
-    return new URL(`../../node_modules/${packageName}/${relativeEntry}`, import.meta.url).pathname;
+    return fileURLToPath(new URL(`../../node_modules/${packageName}/${relativeEntry}`, import.meta.url));
 }
 
 export interface CodebaseMemoryRuntimePaths {

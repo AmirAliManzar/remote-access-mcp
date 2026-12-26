@@ -5,16 +5,16 @@ import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  loadConfig, saveConfig, generateToken, newTokenRecord,
+  loadConfig, tryLoadConfig, saveConfig, generateToken, newTokenRecord,
   configPath, configDir, primaryToken,
   type RamcpConfig, type TokenRecord,
 } from '../core/config.js';
 import { resolveReal, TOOL_SCOPES } from '../core/policy.js';
 import { AuditLog } from '../core/audit.js';
-import { webhookStats } from '../core/webhooks.js';
+import { listApprovals, decideApproval } from '../core/approvals.js';
 import {
   platform, isWindows, isMac, isLinux, hasSystemd, which, platformLabel,
-  readRuntimeState,
+  readRuntimeState, clearRuntimeState,
 } from '../core/platform.js';
 import { ensureCloudflared, resolveCloudflared } from '../core/tunnel.js';
 import { type TunnelProviderName } from '../core/tunnel-providers.js';
@@ -37,6 +37,7 @@ Usage:
 Getting started:
   init [--paths a,b]            Create config + first token
   start [--tunnel] [--provider P] [--direct] [--port P] Run the gateway
+  stop                          Stop a foreground/detached gateway (not a service)
   tunnel [--provider P|--stable] [--debug] [--direct] Start gateway + URL
       providers: auto|localhostrun|cloudflare|pinggy|nport|tailscale|tailscale-serve
       --stable = --provider tailscale: stable public Funnel URL (fixed Tailscale HTTPS name)
@@ -45,8 +46,8 @@ Getting started:
   url [token]                   Print the connector URL for a chatbot
   doctor                        Diagnose everything in one pass
   status                        Config + service summary
-  update [--dry-run]            Update to the latest npm release
-  upgrade [--dry-run]           Alias for update
+  update [--dry-run] [--force]  Update to the latest npm release
+  upgrade [--dry-run] [--force] Alias for update
   version
 
 Paths the AI may touch (per token):
@@ -62,6 +63,8 @@ Tokens:
   token add --name N [--paths a,b] [--shell] [--scopes g,g] [--role auditor|developer|deployer|admin]
             [--read-only] [--rpm N] [--expires YYYY-MM-DD]
   token show [N] [--full] | token rotate [N] | token revoke N
+  approvals list | approvals approve ID | approvals reject ID
+            Decide approval-required shell commands from the operator terminal
 
 Audit:
   audit [--tool T] [--since ISO] [--limit N] [--json]
@@ -82,6 +85,7 @@ Webhooks:
 
 Config:
   config show | export [--out FILE] | import FILE [--merge]
+      export defaults to ~/ramcp-export.json (mode 0600)
 
 Options:
   -h, --help                    Show this help
@@ -145,6 +149,31 @@ function findToken(cfg: RamcpConfig, idOrName?: string): TokenRecord {
 
 const mask = (t: string) => t.slice(0, 6) + '…' + t.slice(-4);
 
+function requireConfig(): RamcpConfig {
+  const cfg = tryLoadConfig();
+  if (!cfg) {
+    console.error('Remote Access MCP is not initialized. Run `ramcp init` first.');
+    process.exit(1);
+  }
+  return cfg;
+}
+
+/** Bracket IPv6 literals when embedding a host in a URL or Host header. */
+function formatHostPort(host: string, port: number): string {
+  return `${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`;
+}
+
+/** A wildcard bind address is reachable locally via loopback, not literally. */
+function localConnectHost(host: string): string {
+  if (host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::' || host === '[::]') return '::1';
+  return host.replace(/^\[|\]$/g, '');
+}
+
+function localBaseUrl(cfg: RamcpConfig, host = cfg.host, port = cfg.port): string {
+  return `http://${formatHostPort(localConnectHost(host), port)}`;
+}
+
 function run(cmd: string, args: string[]): string {
   try { return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); }
   catch { return ''; }
@@ -190,6 +219,7 @@ function cmdInit(args: Args): void {
     log_level: 'info',
     audit: { enabled: true, db_path: path.join(configDir(), 'audit.jsonl') },
     read_only: false,
+    webhooks: [],
     tokens: [],
   };
   const rec = newTokenRecord({ name: 'default', allowed_paths: extraPaths });
@@ -241,19 +271,34 @@ function tailscalePortArg(args: Args): number | undefined {
   return port;
 }
 
+function portArg(args: Args, key: string): number | undefined {
+  const raw = args.values.get(key);
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw)) {
+    console.error(`Invalid --${key} "${raw}": expected an integer from 1 to 65535.`);
+    process.exit(1);
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`Invalid --${key} "${raw}": expected an integer from 1 to 65535.`);
+    process.exit(1);
+  }
+  return port;
+}
+
 async function cmdStart(args: Args): Promise<void> {
   const { runServer } = await import('../server/run.js');
   const tunnelProvider = tunnelProviderArg(args);
   const tailscaleHttpsPort = tailscalePortArg(args);
   await runServer({
     host: args.values.get('host'),
-    port: args.values.has('port') ? parseInt(args.values.get('port')!, 10) : undefined,
+    port: portArg(args, 'port'),
     readOnly: args.flags.has('read-only'),
     tunnel: args.flags.has('tunnel'),
     tunnelProvider,
     tailscaleHttpsPort,
     direct: args.flags.has('direct'),
-    directPort: args.values.has('direct-port') ? parseInt(args.values.get('direct-port')!, 10) : undefined,
+    directPort: portArg(args, 'direct-port'),
     debug: args.flags.has('debug'),
   });
 }
@@ -264,22 +309,55 @@ async function cmdTunnel(args: Args): Promise<void> {
   const tailscaleHttpsPort = tailscalePortArg(args);
   await runServer({
     host: args.values.get('host'),
-    port: args.values.has('port') ? parseInt(args.values.get('port')!, 10) : undefined,
+    port: portArg(args, 'port'),
     readOnly: args.flags.has('read-only'),
     tunnel: !args.flags.has('direct'),
     tunnelProvider,
     tailscaleHttpsPort,
     direct: args.flags.has('direct'),
-    directPort: args.values.has('direct-port') ? parseInt(args.values.get('direct-port')!, 10) : undefined,
+    directPort: portArg(args, 'direct-port'),
     debug: args.flags.has('debug'),
   });
+}
+
+function cmdStop(): void {
+  requireConfig();
+  const rt = readRuntimeState();
+  if (!rt) {
+    console.log('No foreground/detached gateway is running.');
+    return;
+  }
+  if (serviceIsInstalled() && serviceIsActive()) {
+    console.error('The gateway is running as a managed service. Use `ramcp service stop` (sudo on Linux) instead.');
+    process.exit(1);
+  }
+  try { process.kill(rt.pid, 'SIGTERM'); }
+  catch (e: any) {
+    if (e?.code !== 'ESRCH') { console.error(`Could not stop pid ${rt.pid}: ${e?.message || e}`); process.exit(1); }
+  }
+  const deadline = Date.now() + 6000;
+  let alive = true;
+  while (Date.now() < deadline) {
+    // A graceful gateway removes runtime.json before exiting. Its PID can
+    // briefly remain visible as a zombie to a programmatic parent that is
+    // blocked waiting for this CLI, so rely on the runtime record as well.
+    if (!readRuntimeState()) { alive = false; break; }
+    try { process.kill(rt.pid, 0); } catch { alive = false; break; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+  if (alive) {
+    console.error(`Gateway pid ${rt.pid} did not stop within 6s.`);
+    process.exit(1);
+  }
+  clearRuntimeState();
+  console.log(`Stopped gateway pid ${rt.pid}.`);
 }
 
 // ---------------------------------------------------------------------------
 // url
 // ---------------------------------------------------------------------------
 function cmdUrl(args: Args): void {
-  const cfg = loadConfig();
+  const cfg = requireConfig();
   const t = findToken(cfg, args.sub[0] || args.values.get('token'));
 
   // A live tunnel (pid-checked) wins: its URL only exists while that
@@ -298,10 +376,13 @@ function cmdUrl(args: Args): void {
     return;
   }
 
-  const host = cfg.public_host || `${cfg.host}:${cfg.port}`;
-  const scheme = cfg.public_host ? 'https' : 'http';
-  console.log(`${scheme}://${host}/${t.token}${cfg.mcp_path}`);
-  if (!cfg.public_host) {
+  if (cfg.public_host) console.log(`https://${cfg.public_host}/${t.token}${cfg.mcp_path}`);
+  else {
+    // A running gateway may have been started with --host/--port (runtime.json
+    // records the actual bound endpoint), not the configured defaults.
+    const host = rt?.host ?? cfg.host;
+    const port = rt?.port ?? cfg.port;
+    console.log(`${localBaseUrl(cfg, host, port)}/${t.token}${cfg.mcp_path}`);
     console.log('\n(local URL — run `ramcp tunnel` for a public https link)');
   }
 }
@@ -310,7 +391,7 @@ function cmdUrl(args: Args): void {
 // token
 // ---------------------------------------------------------------------------
 function cmdToken(args: Args): void {
-  const cfg = loadConfig();
+  const cfg = requireConfig();
   const sub = args.sub[0];
 
   if (sub === 'list' || !sub) {
@@ -344,25 +425,62 @@ function cmdToken(args: Args): void {
     const name = args.values.get('name') || args.sub[1];
     if (!name) { console.error('--name is required'); process.exit(1); }
     if (cfg.tokens.some(t => t.name === name)) { console.error(`Token "${name}" already exists`); process.exit(1); }
+    const allowedRoles = ['auditor', 'developer', 'deployer', 'admin'];
+    const role = args.values.get('role');
+    if (role !== undefined && !allowedRoles.includes(role)) {
+      console.error(`Unknown role "${role}". Choose: ${allowedRoles.join(', ')}.`);
+      process.exit(1);
+    }
+    let rpm: number | undefined;
+    if (args.values.has('rpm')) {
+      const raw = args.values.get('rpm')!;
+      const n = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n < 1 || n > 1_000_000) {
+        console.error(`Invalid --rpm "${raw}": expected a positive integer.`);
+        process.exit(1);
+      }
+      rpm = n;
+    }
+    let expires: string | undefined;
+    if (args.values.has('expires')) {
+      const raw = args.values.get('expires')!;
+      const when = new Date(raw);
+      if (!Number.isFinite(when.getTime())) { console.error(`Invalid --expires "${raw}": use an ISO date such as 2027-01-31.`); process.exit(1); }
+      if (when.getTime() <= Date.now()) { console.error(`--expires "${raw}" is in the past; the token would be unusable.`); process.exit(1); }
+      expires = when.toISOString();
+    }
+    let approval: 'auto' | 'approval-required' | undefined;
+    if (args.values.has('approval')) {
+      const raw = args.values.get('approval')!;
+      if (raw === 'auto') approval = 'auto';
+      else if (raw === 'required' || raw === 'approval-required') approval = 'approval-required';
+      else { console.error(`Invalid --approval "${raw}": choose auto or required.`); process.exit(1); }
+    }
+    let scopes = splitList(args.values.get('scopes'));
+    if (scopes.length === 1 && scopes[0] === 'all') scopes = [];
+    const unknownScopes = scopes.filter(s => !(s in TOOL_SCOPES));
+    if (unknownScopes.length) {
+      console.error(`Unknown scope group(s): ${unknownScopes.join(', ')}. Available: ${Object.keys(TOOL_SCOPES).join(', ')}`);
+      process.exit(1);
+    }
     const rec = newTokenRecord({
       name,
       shell_enabled: args.flags.has('shell') ? true : args.flags.has('no-shell') ? false : undefined,
       allowed_paths: splitList(args.values.get('paths')).map(resolveReal),
       denied_paths: splitList(args.values.get('deny')).map(resolveReal),
-      scopes: splitList(args.values.get('scopes')),
+      scopes,
       read_only: args.flags.has('read-only'),
-      max_requests_per_minute: args.values.has('rpm') ? parseInt(args.values.get('rpm')!, 10) : undefined,
-      expires: args.values.get('expires'),
-      role: args.values.get('role') as any,
+      max_requests_per_minute: rpm,
+      expires,
+      role: role as TokenRecord['role'],
       command_allowlist: splitList(args.values.get('commands')),
-      approval_mode: args.values.get('approval') === 'required' ? 'approval-required' : args.values.get('approval') === 'auto' ? 'auto' : undefined,
+      approval_mode: approval,
     });
     cfg.tokens.push(rec);
     saveConfig(cfg);
-    const host = cfg.public_host || `${cfg.host}:${cfg.port}`;
-    const scheme = cfg.public_host ? 'https' : 'http';
     console.log(`Token "${name}" created (${rec.id})`);
-    console.log(`URL: ${scheme}://${host}/${rec.token}${cfg.mcp_path}`);
+    if (cfg.public_host) console.log(`URL: https://${cfg.public_host}/${rec.token}${cfg.mcp_path}`);
+    else console.log(`URL: ${localBaseUrl(cfg)}/${rec.token}${cfg.mcp_path}`);
     return;
   }
 
@@ -382,7 +500,9 @@ function cmdToken(args: Args): void {
   }
 
   if (sub === 'revoke') {
-    const t = findToken(cfg, args.sub[1] || args.values.get('token'));
+    const selector = args.sub[1] || args.values.get('token');
+    if (!selector) { console.error('Usage: ramcp token revoke <id|name> (an explicit token is required).'); process.exit(1); }
+    const t = findToken(cfg, selector);
     if (cfg.tokens.length === 1) { console.error('Cannot revoke the last token.'); process.exit(1); }
     cfg.tokens = cfg.tokens.filter(x => x !== t);
     saveConfig(cfg);
@@ -398,7 +518,7 @@ function cmdToken(args: Args): void {
 // policy — multi-path, token-selectable
 // ---------------------------------------------------------------------------
 function cmdPolicy(args: Args): void {
-  const cfg = loadConfig();
+  const cfg = requireConfig();
   const action = args.sub[0] || 'show';
 
   // Global switch (no token selector)
@@ -488,26 +608,66 @@ function cmdScopes(): void {
 // audit
 // ---------------------------------------------------------------------------
 function cmdAudit(args: Args): void {
-  const cfg = loadConfig();
-  if (!cfg.audit.enabled) { console.log('Audit log is disabled.'); return; }
+  const cfg = requireConfig();
+  const verifying = args.sub[0] === 'chain' || args.flags.has('verify');
+  if (!cfg.audit.enabled) {
+    if (verifying) { console.error('Audit log is disabled; hash chain cannot be verified.'); process.exit(2); }
+    if (jsonOut(args)) console.log('[]');
+    else console.log('Audit log is disabled.');
+    return;
+  }
   const audit = new AuditLog(cfg.audit.db_path);
 
-  if (args.sub[0] === 'chain' || args.flags.has('verify')) {
+  if (verifying) {
     const bad = audit.verify();
     console.log(bad === null ? '✔ hash chain intact' : `✖ TAMPERED — first bad entry: line ${bad}`);
     process.exit(bad === null ? 0 : 2);
   }
 
+  let since: number | undefined;
+  if (args.values.has('since')) {
+    since = new Date(args.values.get('since')!).getTime();
+    if (!Number.isFinite(since)) { console.error(`Invalid --since "${args.values.get('since')}": expected an ISO date/time.`); process.exit(1); }
+  }
+  let limit = 50;
+  if (args.values.has('limit')) {
+    const raw = args.values.get('limit')!;
+    limit = Number(raw);
+    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      console.error(`Invalid --limit "${raw}": expected an integer from 1 to 1000.`); process.exit(1);
+    }
+  }
   const rows = audit.query({
     tool: args.values.get('tool'),
-    since: args.values.has('since') ? new Date(args.values.get('since')!).getTime() : undefined,
-    limit: args.values.has('limit') ? parseInt(args.values.get('limit')!, 10) : 50,
+    since,
+    limit,
   });
   if (jsonOut(args)) { console.log(JSON.stringify(rows, null, 2)); return; }
   if (!rows.length) { console.log('(no audit entries)'); return; }
   for (const r of rows) {
     console.log(`${new Date(r.ts).toISOString().slice(0, 19)}  fp:${r.token_fingerprint}  ${r.tool.padEnd(22)} ${r.is_error ? 'ERR' : 'ok '} ${r.duration_ms}ms`);
   }
+}
+
+function cmdApprovals(args: Args): void {
+  if (!tryLoadConfig()) { console.error('Remote Access MCP is not initialized. Run `ramcp init` first.'); process.exit(1); }
+  const action = args.sub[0] || 'list';
+  if (action === 'list') {
+    const rows = listApprovals('pending');
+    if (jsonOut(args)) { console.log(JSON.stringify(rows, null, 2)); return; }
+    if (!rows.length) { console.log('(no pending approvals)'); return; }
+    for (const a of rows) console.log(`${a.id} | ${a.created} | shell:${a.shell || 'auto'} | cwd:${a.cwd || '(inherit)'} | ${a.command.slice(0, 160)}`);
+    return;
+  }
+  if (action !== 'approve' && action !== 'reject') {
+    console.error('Usage: ramcp approvals list | approve <id> | reject <id>');
+    process.exit(1);
+  }
+  const id = args.sub[1];
+  if (!id) { console.error(`Usage: ramcp approvals ${action} <id>`); process.exit(1); }
+  const updated = decideApproval(id, undefined, action === 'approve', 'cli-operator');
+  if (!updated) { console.error(`Approval ${id} not found.`); process.exit(1); }
+  console.log(`Approval ${id}: ${updated.status} (by cli-operator)`);
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +679,12 @@ async function cmdDoctor(args: Args): Promise<void> {
   const bad = (n: string, m: string) => results.push([`✖ ${n}`, m]);
   const warn = (n: string, m: string) => results.push([`⚠ ${n}`, m]);
 
-  const cfg = loadConfig();
+  const cfg = tryLoadConfig();
+  if (!cfg) {
+    console.log('✖ config        not initialized — run `ramcp init` first');
+    process.exitCode = 1;
+    return;
+  }
   ok('platform', platformLabel());
   ok('config', configPath());
 
@@ -531,23 +696,28 @@ async function cmdDoctor(args: Args): Promise<void> {
     bad('tokens', 'none — run `ramcp init`');
   }
 
-  // port / gateway
+  // port / gateway — prefer the endpoint recorded by the live process; it
+  // may have been started with --port/--host different from config.json.
+  const rt = readRuntimeState();
+  const probeHost = rt?.host ?? cfg.host;
+  const probePort = rt?.port ?? cfg.port;
+  const connectHost = localConnectHost(probeHost);
   const inUse = await new Promise<boolean>((resolve) => {
     const srv = net.createServer();
     srv.once('error', () => resolve(true));
     srv.once('listening', () => srv.close(() => resolve(false)));
-    srv.listen(cfg.port, cfg.host);
+    srv.listen(probePort, probeHost);
   });
   const svcActive = serviceIsActive();
   if (inUse) {
     try {
-      const resp = await fetch(`http://${cfg.host}:${cfg.port}/health`, { signal: AbortSignal.timeout(4000) });
+      const resp = await fetch(`http://${formatHostPort(connectHost, probePort)}/health`, { signal: AbortSignal.timeout(4000) });
       const body = (await resp.json()) as { status?: string; version?: string };
       body.status === 'ok'
-        ? ok('gateway', `healthy on ${cfg.host}:${cfg.port} (v${body.version})`)
+        ? ok('gateway', `healthy on ${formatHostPort(probeHost, probePort)} (v${body.version})`)
         : bad('gateway', `unexpected reply: ${JSON.stringify(body)}`);
     } catch {
-      warn('gateway', `port ${cfg.port} is in use but /health did not answer — another app?`);
+      warn('gateway', `port ${probePort} is in use but /health did not answer — another app?`);
     }
   } else {
     warn('gateway', `not running — start with \`ramcp tunnel\` or \`ramcp start\``);
@@ -583,7 +753,6 @@ async function cmdDoctor(args: Args): Promise<void> {
   }
 
   // live tunnel state (a running `ramcp tunnel` in another terminal)
-  const rt = readRuntimeState();
   if (rt?.tunnel_url) {
     try {
       const resp = await fetch(`${rt.tunnel_url}/health`, { signal: AbortSignal.timeout(8000) });
@@ -724,16 +893,18 @@ function cmdService(args: Args): void {
     if (!fs.existsSync(log)) { console.log(`No log file at ${log}`); return; }
     if (args.flags.has('f') || args.flags.has('follow')) {
       console.log(`(following ${log} — Ctrl+C to stop)`);
-      let size = fs.statSync(log).size;
+      let offset = fs.statSync(log).size;
       setInterval(() => {
-        const s = fs.statSync(log).size;
-        if (s > size) {
+        let s: number;
+        try { s = fs.statSync(log).size; } catch { return; }
+        // Rotation/truncation: restart from the beginning of the new file.
+        if (s < offset) offset = 0;
+        if (s > offset) {
           const fd = fs.openSync(log, 'r');
-          const buf = Buffer.alloc(s - size);
-          fs.readSync(fd, buf, 0, buf.length, size);
+          const buf = Buffer.alloc(s - offset);
+          const read = fs.readSync(fd, buf, 0, buf.length, offset);
           fs.closeSync(fd);
-          process.stdout.write(buf.toString());
-          size = s;
+          if (read > 0) { process.stdout.write(buf.subarray(0, read).toString()); offset += read; }
         }
       }, 700);
       return;
@@ -755,8 +926,35 @@ function systemdQuote(value: string): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
 }
 
+/**
+ * `sudo ramcp service install` normally sees root's HOME. The operator did
+ * their init/policy as their own user, so read that user's config and point
+ * the unit at the same HOME. Falls back to root's own config for setups that
+ * deliberately initialized as root.
+ */
+function serviceInstallContext(): { cfg: RamcpConfig; home: string } {
+  if (hasSystemd() && process.getuid?.() === 0 && process.env.SUDO_USER && process.env.SUDO_USER !== 'root') {
+    try {
+      const passwd = execFileSync('getent', ['passwd', process.env.SUDO_USER], { encoding: 'utf8' }).trim().split(':');
+      const home = passwd[5];
+      if (home && path.isAbsolute(home)) {
+        const candidate = path.join(home, '.config', 'remote-access-mcp', 'config.json');
+        if (fs.existsSync(candidate)) {
+          const cfg = JSON.parse(fs.readFileSync(candidate, 'utf8')) as RamcpConfig;
+          if (Array.isArray(cfg.tokens)) return { cfg, home };
+        }
+      }
+    } catch { /* fall through to the running user's config */ }
+  }
+  return { cfg: requireConfig(), home: os.homedir() };
+}
+
 function installService(args: Args): void {
-  const cfg = loadConfig();
+  if (hasSystemd() && process.getuid?.() !== 0) {
+    console.error('systemd install requires root (sudo).');
+    process.exit(1);
+  }
+  const { cfg, home: serviceHome } = serviceInstallContext();
   const nodeBin = process.execPath;
   const entry = path.join(PKG_ROOT, 'dist', 'server', 'run.js');
   const dryRun = args.flags.has('dry-run');
@@ -768,10 +966,13 @@ function installService(args: Args): void {
   if (provider) serviceArgs.push('--provider', provider);
   if (tailscalePort !== undefined) serviceArgs.push('--tailscale-port', String(tailscalePort));
   const domain = args.values.get('domain') || '';
+  if (domain && !hasSystemd()) {
+    console.error('--domain writes an nginx vhost and is supported only on Linux hosts with systemd. Remove --domain on macOS/Windows.');
+    process.exit(1);
+  }
 
   // ---- Linux (systemd) ----
   if (hasSystemd()) {
-    if (process.getuid?.() !== 0) { console.error('systemd install requires root (sudo).'); process.exit(1); }
     const unit = `[Unit]
 Description=Remote Access MCP Gateway
 After=network.target
@@ -782,7 +983,7 @@ ExecStart=${[nodeBin, entry, ...serviceArgs].map(systemdQuote).join(' ')}
 Restart=on-failure
 RestartSec=5
 Environment=NODE_ENV=production
-Environment=HOME=${systemdQuote(os.homedir())}
+Environment=HOME=${systemdQuote(serviceHome)}
 
 [Install]
 WantedBy=multi-user.target
@@ -906,8 +1107,8 @@ function uninstallService(): void {
     } else console.log('Service not installed.');
     const sitesDir = '/etc/nginx/sites-enabled';
     if (fs.existsSync(sitesDir)) {
-      const cfg = loadConfig();
-      for (const f of fs.readdirSync(sitesDir)) {
+      const cfg = tryLoadConfig();
+      if (cfg) for (const f of fs.readdirSync(sitesDir)) {
         try {
           if (fs.readFileSync(path.join(sitesDir, f), 'utf8').includes(`proxy_pass http://${cfg.host}:${cfg.port}`)) {
             fs.unlinkSync(path.join(sitesDir, f));
@@ -941,12 +1142,12 @@ function uninstallService(): void {
 // status
 // ---------------------------------------------------------------------------
 function cmdStatus(): void {
-  const cfg = loadConfig();
+  const cfg = requireConfig();
   const rt = readRuntimeState();
   console.log(`platform:          ${platformLabel()}`);
   console.log(`config:            ${configPath()}`);
   console.log(`${serviceLabel()}:${' '.repeat(Math.max(1, 19 - serviceLabel().length - 1))}${serviceIsInstalled() ? (serviceIsActive() ? 'installed, active' : 'installed, inactive') : 'not installed'}`);
-  console.log(`listen:            ${cfg.host}:${cfg.port}${cfg.mcp_path}`);
+  console.log(`listen:            ${formatHostPort(rt?.host ?? cfg.host, rt?.port ?? cfg.port)}${cfg.mcp_path}${rt ? '  (live)' : '  (configured)'}`);
   console.log(`gateway process:   ${rt ? `running (pid ${rt.pid})` : 'not running'}`);
   console.log(`public_host:       ${cfg.public_host || '(none — use `ramcp tunnel`)'}`);
   console.log(`live tunnel:       ${rt?.tunnel_url || '(none)'}`);
@@ -961,37 +1162,93 @@ function cmdStatus(): void {
 // schedule / update
 // ---------------------------------------------------------------------------
 function cmdSchedule(args: Args): void {
+  const action = args.sub[0] || 'list';
+  if (action !== 'list') {
+    console.error('Usage: ramcp schedule list [--json]');
+    process.exit(1);
+  }
   const p = path.join(configDir(), 'schedule.json');
-  if (jsonOut(args)) { console.log(fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '[]'); return; }
-  try {
-    const tasks = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (!tasks.length) { console.log('(no scheduled tasks)'); return; }
-    for (const t of tasks) console.log(`${t.id} | ${t.enabled ? 'on' : 'off'} | ${t.command} | next: ${t.next_run || t.run_at || '-'}`);
-  } catch { console.log('(no scheduled tasks)'); }
+  if (!fs.existsSync(p)) {
+    if (jsonOut(args)) { console.log('[]'); return; }
+    console.log('(no scheduled tasks)');
+    return;
+  }
+  let tasks: any;
+  try { tasks = JSON.parse(fs.readFileSync(p, 'utf8')); }
+  catch (e: any) { console.error(`Cannot parse ${p}: ${e?.message || e}`); process.exit(1); }
+  if (!Array.isArray(tasks)) { console.error(`Cannot read ${p}: expected a JSON array of scheduled tasks.`); process.exit(1); }
+  if (jsonOut(args)) { console.log(JSON.stringify(tasks, null, 2)); return; }
+  if (!tasks.length) { console.log('(no scheduled tasks)'); return; }
+  for (const t of tasks) console.log(`${t.id} | ${t.enabled ? 'on' : 'off'} | ${t.command} | next: ${t.next_run || t.run_at || '-'}${t.ownerFingerprint ? '' : ' | unowned/legacy'}`);
+}
+
+export function compareVersions(a: string, b: string): number | null {
+  const parse = (value: string) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value.trim());
+    if (!m) return null;
+    return { nums: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] || '' };
+  };
+  const x = parse(a), y = parse(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < 3; i++) if (x.nums[i] !== y.nums[i]) return x.nums[i] > y.nums[i] ? 1 : -1;
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre.localeCompare(y.pre, undefined, { numeric: true });
 }
 
 async function cmdUpdate(args: Args): Promise<void> {
   console.log(`current: v${PKG.version}`);
-  const latest = await fetch('https://registry.npmjs.org/remote-access-mcp/latest')
-    .then(r => r.json()).then((j: unknown) => (j as { version: string }).version)
+  const latest = await fetch('https://registry.npmjs.org/remote-access-mcp/latest', { signal: AbortSignal.timeout(10_000), headers: { Accept: 'application/json' } })
+    .then(r => { if (!r.ok) throw new Error(`registry returned HTTP ${r.status}`); return r.json(); })
+    .then((j: unknown) => (j as { version?: unknown }).version)
     .catch(() => null);
-  if (!latest) { console.error('could not reach npm registry'); process.exit(1); }
-  if (latest === PKG.version) { console.log('already up to date'); return; }
+  if (typeof latest !== 'string' || compareVersions(latest, '0.0.0') === null) { console.error('could not reach npm registry or received an invalid version'); process.exit(1); }
+  const order = compareVersions(PKG.version, latest);
+  if (order === 0) { console.log('already up to date'); return; }
   console.log(`latest:  v${latest}`);
+  if (order === 1 && !args.flags.has('force')) {
+    console.log('current version is newer than the registry release; use `ramcp update --force` to install the registry version anyway');
+    return;
+  }
   if (args.flags.has('dry-run')) { console.log('(dry-run — no changes)'); return; }
-  if (isLinux() && process.getuid?.() !== 0) { console.error('upgrade requires root (sudo) for a global npm install'); process.exit(1); }
-  const npmCommand = isWindows() ? 'npm.cmd' : 'npm';
+  const spec = `remote-access-mcp@${latest}`;
   try {
-    execFileSync(npmCommand, ['install', '-g', `remote-access-mcp@${latest}`], { stdio: 'inherit' });
+    if (isWindows()) {
+      // Node cannot execFile a .cmd shim directly on Windows; invoke it through
+      // the command interpreter with a fixed, validated version string.
+      execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `npm.cmd install -g ${spec}`], { stdio: 'inherit' });
+    } else {
+      execFileSync('npm', ['install', '-g', spec], { stdio: 'inherit' });
+    }
   } catch (error: any) {
     console.error(`update failed: ${error?.code || error?.message || 'npm install failed'}`);
+    if (isLinux()) console.error('If npm reports EACCES, configure a user-owned npm prefix (nvm/fnm/Volta or `npm config set prefix ~/.local`) or run the npm install with sudo.');
     process.exit(1);
   }
   if (serviceIsInstalled()) {
-    if (hasSystemd()) run('systemctl', ['restart', SERVICE_NAME]);
-    else if (isMac()) { run('launchctl', ['unload', launchdFile()]); run('launchctl', ['load', '-w', launchdFile()]); }
-    else if (isWindows()) { run('schtasks', ['/end', '/tn', SCHTASK_NAME]); run('schtasks', ['/run', '/tn', SCHTASK_NAME]); }
-    console.log(`service restarted on v${latest}`);
+    let restarted = false;
+    let reason = '';
+    try {
+      if (hasSystemd()) {
+        if (process.getuid?.() !== 0) reason = 'systemd restart requires root';
+        else { execFileSync('systemctl', ['restart', SERVICE_NAME], { stdio: 'ignore' }); restarted = true; }
+      } else if (isMac()) {
+        execFileSync('launchctl', ['unload', '-w', launchdFile()], { stdio: 'ignore' });
+        execFileSync('launchctl', ['load', '-w', launchdFile()], { stdio: 'ignore' });
+        restarted = true;
+      } else if (isWindows()) {
+        execFileSync('schtasks', ['/end', '/tn', SCHTASK_NAME], { stdio: 'ignore' });
+        execFileSync('schtasks', ['/run', '/tn', SCHTASK_NAME], { stdio: 'ignore' });
+        restarted = true;
+      }
+    } catch (e: any) { reason = e?.message || String(e); }
+    if (restarted) console.log(`service restarted on v${latest}`);
+    else {
+      console.error(`package updated to v${latest}, but the installed service was not restarted${reason ? ` (${reason})` : ''}.`);
+      const hint = hasSystemd() ? 'sudo ramcp service restart' : isMac() ? 'ramcp service restart' : 'ramcp service restart';
+      console.error(`Run \`${hint}\` to load the new version.`);
+    }
   }
 }
 
@@ -999,13 +1256,20 @@ async function cmdUpdate(args: Args): Promise<void> {
 // webhook — outbound notifications
 // ---------------------------------------------------------------------------
 function cmdWebhook(args: Args): void {
-  const cfg = loadConfig();
+  const cfg = requireConfig();
   const sub = args.sub[0] || 'list';
 
   if (sub === 'add') {
     const url = args.values.get('url');
     if (!url || !/^https?:\/\//.test(url)) { console.error('Usage: ramcp webhook add --url https://… [--events tool.error,tool.success]'); process.exit(1); }
-    const events = splitList(args.values.get('events') || 'tool.error');
+    let events = splitList(args.values.get('events') || 'tool.error');
+    const allowedEvents = new Set(['tool.error', 'tool.success', '*']);
+    const invalid = events.filter(e => !allowedEvents.has(e));
+    if (invalid.length || !events.length) {
+      console.error(`Invalid webhook event(s): ${invalid.join(', ') || '(none)'}. Supported: tool.error, tool.success, *`);
+      process.exit(1);
+    }
+    if (events.includes('*')) events = ['*'];
     cfg.webhooks!.push({ url, events, enabled: true });
     saveConfig(cfg);
     console.log(`✔ webhook added: ${url}`);
@@ -1033,28 +1297,27 @@ function cmdWebhook(args: Args): void {
   }
 
   // list
-  const stats = webhookStats();
   if (!cfg.webhooks!.length) { console.log('(no webhooks — add with `ramcp webhook add --url …`)'); return; }
   for (const w of cfg.webhooks!) {
     console.log(`${w.enabled ? '✔' : '⏸'}  ${w.url}`);
     console.log(`     events: ${w.events.join(', ')}`);
   }
-  console.log(`\nsession stats: sent=${stats.sent} failed=${stats.failed}`);
 }
 
 // ---------------------------------------------------------------------------
 // config — export / import / show
 // ---------------------------------------------------------------------------
 function cmdConfig(args: Args): void {
-  const cfg = loadConfig();
   const sub = args.sub[0] || 'show';
 
   if (sub === 'export') {
-    const out = args.values.get('out') || 'ramcp-export.json';
+    const cfg = requireConfig();
+    const out = path.resolve(args.values.get('out') || path.join(os.homedir(), 'ramcp-export.json'));
     const snapshot = JSON.parse(JSON.stringify(cfg)) as typeof cfg;
     // strip nothing — export is a full backup by design; tokens are the
     // secrets that make the backup useful. Warn loudly instead.
     fs.writeFileSync(out, JSON.stringify(snapshot, null, 2), { mode: 0o600 });
+    try { fs.chmodSync(out, 0o600); } catch { /* Windows ACLs / unsupported FS */ }
     console.log(`✔ exported ${cfg.tokens.length} token(s), ${(cfg.webhooks || []).length} webhook(s) → ${out}`);
     console.log('⚠ this file contains live tokens — store it encrypted and delete when done.');
     return;
@@ -1063,19 +1326,39 @@ function cmdConfig(args: Args): void {
   if (sub === 'import') {
     const file = args.sub[1];
     if (!file) { console.error('Usage: ramcp config import <file> [--merge]'); process.exit(1); }
-    let incoming: RamcpConfig;
-    try { incoming = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    let raw: unknown;
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); }
     catch (e: any) { console.error(`cannot read ${file}: ${e.message}`); process.exit(1); }
-    if (!Array.isArray(incoming.tokens)) { console.error('not a ramcp export (no tokens array)'); process.exit(1); }
-    if (args.flags.has('merge')) {
+    const merge = args.flags.has('merge');
+    const errors = validateImportedConfig(raw, !merge);
+    if (errors.length) {
+      console.error(`Import rejected; existing config was not changed:\n${errors.map(x => `  - ${x}`).join('\n')}`);
+      process.exit(1);
+    }
+    const incoming = raw as RamcpConfig;
+    const backup = () => {
+      if (!fs.existsSync(configPath())) return;
+      const dst = `${configPath()}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      fs.copyFileSync(configPath(), dst);
+      try { fs.chmodSync(dst, 0o600); } catch { /* best effort */ }
+      console.log(`Previous config backed up → ${dst}`);
+    };
+    if (merge) {
+      const cfg = requireConfig();
+      for (const t of incoming.tokens) {
+        if (cfg.tokens.some(x => x.token === t.token)) continue;
+        if (cfg.tokens.some(x => x.id === t.id)) { console.error(`Import rejected: token id "${t.id}" already exists with a different secret.`); process.exit(1); }
+      }
       // merge: keep local identity (host/port/domain/paths), union tokens,
       // add webhooks that are new.
       const existingUrls = new Set((cfg.webhooks || []).map(w => w.url));
-      for (const w of incoming.webhooks || []) if (!existingUrls.has(w.url)) cfg.webhooks!.push(w);
+      for (const w of incoming.webhooks || []) if (!existingUrls.has(w.url)) cfg.webhooks!.push({ url: w.url, events: [...w.events], enabled: w.enabled });
       for (const t of incoming.tokens) if (!cfg.tokens.some(x => x.token === t.token)) cfg.tokens.push(t);
+      backup();
       saveConfig(cfg);
       console.log('✔ merged (local host/port/domain and existing entries preserved)');
     } else {
+      backup();
       saveConfig(incoming);
       console.log(`✔ imported ${incoming.tokens.length} token(s) — replaced existing config`);
       console.log('(restart the service or reconnect clients to apply)');
@@ -1084,7 +1367,60 @@ function cmdConfig(args: Args): void {
   }
 
   // show
+  const cfg = requireConfig();
   console.log(JSON.stringify(cfg, null, 2));
+}
+
+function validateImportedConfig(raw: unknown, full: boolean): string[] {
+  const errors: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ['not a ramcp config object'];
+  const c = raw as Record<string, any>;
+  const isStringArray = (v: unknown) => Array.isArray(v) && v.every(x => typeof x === 'string');
+  if (full) {
+    if (typeof c.host !== 'string' || !c.host.trim()) errors.push('host must be a non-empty string');
+    if (!Number.isInteger(c.port) || c.port < 1 || c.port > 65535) errors.push('port must be an integer from 1 to 65535');
+    if (typeof c.mcp_path !== 'string' || !/^\/[A-Za-z0-9._~\/-]*$/.test(c.mcp_path)) errors.push('mcp_path must be an absolute URL path such as /mcp');
+    if (typeof c.public_host !== 'string') errors.push('public_host must be a string');
+    if (typeof c.log_level !== 'string') errors.push('log_level must be a string');
+    if (typeof c.read_only !== 'boolean') errors.push('read_only must be a boolean');
+    if (!c.audit || typeof c.audit !== 'object' || typeof c.audit.enabled !== 'boolean' || typeof c.audit.db_path !== 'string' || !c.audit.db_path) errors.push('audit must have enabled (boolean) and db_path (string)');
+    if (c.webhooks !== undefined && !Array.isArray(c.webhooks)) errors.push('webhooks must be an array');
+  }
+  if (!Array.isArray(c.tokens)) { errors.push('tokens must be an array'); return errors; }
+  const ids = new Set<string>(), secrets = new Set<string>(), names = new Set<string>();
+  const roles = new Set(['auditor', 'developer', 'deployer', 'admin', ...(c.roles && typeof c.roles === 'object' ? Object.keys(c.roles) : [])]);
+  c.tokens.forEach((t: any, i: number) => {
+    const where = `tokens[${i}]`;
+    if (!t || typeof t !== 'object' || Array.isArray(t)) { errors.push(`${where} must be an object`); return; }
+    for (const key of ['id', 'name', 'token', 'created']) if (typeof t[key] !== 'string' || !t[key].trim()) errors.push(`${where}.${key} must be a non-empty string`);
+    if (typeof t.token === 'string' && t.token.length < 8) errors.push(`${where}.token is too short`);
+    if (typeof t.id === 'string') { if (ids.has(t.id)) errors.push(`${where}.id duplicates another token`); ids.add(t.id); }
+    if (typeof t.token === 'string') { if (secrets.has(t.token)) errors.push(`${where}.token duplicates another token`); secrets.add(t.token); }
+    if (typeof t.name === 'string') { if (names.has(t.name)) errors.push(`${where}.name duplicates another token`); names.add(t.name); }
+    if (!isStringArray(t.scopes)) errors.push(`${where}.scopes must be an array of strings`);
+    else {
+      const unknown = t.scopes.filter((s: string) => !(s in TOOL_SCOPES));
+      if (unknown.length) errors.push(`${where}.scopes has unknown group(s): ${unknown.join(', ')}`);
+    }
+    if (!isStringArray(t.allowed_paths)) errors.push(`${where}.allowed_paths must be an array of strings`);
+    if (!isStringArray(t.denied_paths)) errors.push(`${where}.denied_paths must be an array of strings`);
+    if (typeof t.shell_enabled !== 'boolean') errors.push(`${where}.shell_enabled must be a boolean`);
+    if (t.read_only !== undefined && typeof t.read_only !== 'boolean') errors.push(`${where}.read_only must be a boolean`);
+    if (t.role !== undefined && !roles.has(t.role)) errors.push(`${where}.role is not a known role`);
+    if (t.expires !== undefined && (!Number.isFinite(new Date(t.expires).getTime()))) errors.push(`${where}.expires is not a valid date`);
+    if (t.max_requests_per_minute !== undefined && (!Number.isInteger(t.max_requests_per_minute) || t.max_requests_per_minute < 1)) errors.push(`${where}.max_requests_per_minute must be a positive integer`);
+    if (t.approval_mode !== undefined && !['auto', 'approval-required'].includes(t.approval_mode)) errors.push(`${where}.approval_mode must be auto or approval-required`);
+    if (t.command_allowlist !== undefined && !isStringArray(t.command_allowlist)) errors.push(`${where}.command_allowlist must be an array of strings`);
+  });
+  if (c.webhooks !== undefined) {
+    if (!Array.isArray(c.webhooks)) errors.push('webhooks must be an array');
+    else c.webhooks.forEach((w: any, i: number) => {
+      if (!w || typeof w !== 'object' || typeof w.url !== 'string' || !/^https?:\/\//.test(w.url)) errors.push(`webhooks[${i}].url must be http(s) URL`);
+      else if (!isStringArray(w.events) || !w.events.length) errors.push(`webhooks[${i}].events must be a non-empty array`);
+      if (typeof w?.enabled !== 'boolean') errors.push(`webhooks[${i}].enabled must be a boolean`);
+    });
+  }
+  return errors;
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,12 +1440,14 @@ export async function main(argv: string[]): Promise<void> {
   switch (args.command) {
     case 'init': cmdInit(args); break;
     case 'start': await cmdStart(args); break;
+    case 'stop': cmdStop(); break;
     case 'tunnel': await cmdTunnel(args); break;
     case 'url': cmdUrl(args); break;
     case 'token': cmdToken(args); break;
     case 'policy': cmdPolicy(args); break;
     case 'scopes': cmdScopes(); break;
     case 'audit': cmdAudit(args); break;
+    case 'approvals': cmdApprovals(args); break;
     case 'doctor': await cmdDoctor(args); break;
     case 'service': cmdService(args); break;
     case 'status': cmdStatus(); break;

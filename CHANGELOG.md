@@ -1,4 +1,25 @@
-# Unreleased
+# 5.0.0 — 2026-12-26
+
+## Security and breaking changes
+
+- **Node.js 22.12+ is now required** (the supported lines are Node 22 and 24; Node 18/20 are no longer supported). Dependencies were refreshed to MCP SDK 1.32, Express 5.3, Zod 4.6, better-sqlite3 12.11 and Vitest 5; `npm audit` reports zero advisories for the full dependency tree. better-sqlite3 12.11 keeps the prebuild-install flow so slim Linux servers without a compiler can install it; 13.2's npm packaging tried to run node-gyp without build tools.
+- **Plugin lifecycle is administrative:** `plugin_install` and `plugin_remove` require a token with the `admin` role in addition to the plugins scope and a non-read-only token. Plugin names must be one safe path segment; traversal names such as `..` are rejected before any filesystem operation, and lock cleanup no longer masks the original error.
+- **Git tool is a safe subset:** read-only inspection works without shell; local write verbs require `shell_enabled` and non-read-only. Rebasing, bisect-run, config writes, clone/worktree/archive/apply, external diff/textconv and arbitrary output paths are rejected here and must use `run_command` under shell policy. Git runs with hardened config/environment and disabled hooks, fsmonitor, signing and pagers.
+- **No self-approval:** `approval_decide` requires an admin/deployer token; operators decide requests with the new `ramcp approvals list|approve|reject`. Background, parallel and scheduled execution is refused for approval-required tokens (use approved `run_command`).
+- **Scheduled runs are owner-bound and policy-checked live:** the owner fingerprint is stored at creation; listing/cancel are owner-only; every due run revalidates token existence, scopes, read-only, shell, allowlist and approval mode, and writes a `scheduled_execution` audit record. Ownerless tasks from older versions do not execute; recreate them.
+- **Path sandbox:** `resolveReal` now uses `lstat`/`readlink` recursively, closing the dangling-symlink escape that allowed writes outside an allowed directory.
+- **Outbound network guard:** shared HTTP client validates all DNS answers, pins the socket to the validated public IP, revalidates every redirect, refuses HTTPS→HTTP downgrade, strips credentials on cross-origin redirects, decodes with a bounded output limit and parses bracketed/IPv4-mapped/NAT64 IPv6 plus reserved/private/CGNAT/documentation ranges. Applied to `web_fetch`, `http_request`, `port_check` and optional browser routes.
+- **Read-only and automation gaps:** database queries, tasks, plans and other mutations are classified correctly; task resume re-applies supervised approval and resets stale running/failed actions; read-only changes hot-reload and close existing sessions; `--read-only` applies to the live gateway; optional integration proxies/resources enforce scopes; recovery risk cannot be understated; exact per-token rate limits replace the over-generous global bucket.
+- **Data/audit integrity:** audit redaction is recursive; `download_file` and `job_output` bypass generic context truncation; job cancellation survives SIGKILL/taskkill; SQLite uses single prepared statements with forbidden attach/VACUUM INTO/load_extension and real change counts; database adapters pass `psql -c` and Redis argv correctly; `edit_file` replacement is literal.
+
+## Reliability, CLI, TUI and packaging
+
+- Read-only commands and the TUI no longer create a config/token as a side effect. `url`, `status` and `doctor` use the live runtime's bound host/port and bracket IPv6 correctly. Missing initialization gives an actionable `ramcp init` message.
+- Token add validates roles, scopes, rpm, expiry and approval mode; `token revoke` requires an explicit selector. Config import validates and backs up existing config; export defaults outside the repository and forces mode 0600. Audit filters/disabled chain exit codes, schedule corruption, webhook event validation and update version comparison/restart reporting were fixed. `ramcp stop` stops foreground/detached gateways.
+- TUI was reworked: no overlapping controls, visible footer, no leaked key handlers, correct first-run detection, token shown once, min 88×30 terminal guard, auto-refresh of shell command output, cross-platform service detection and non-blocking detached start for gateways/tunnels with readiness polling and log tails. Linux sudo-required actions show the exact command.
+- Service install passes provider/Tailscale flags through the direct server entry; `--domain` is rejected off Linux; sudo installation on systemd reads the invoking user's config and writes matching `HOME`; log follow handles truncation. Windows service log capture remains a documented limitation.
+- Refresh installers to Node 22.12+, fix the fresh-Node Unix install prefix so `~/.local/bin/ramcp` exists, add `prepack`, ship `ROADMAP.md` in the tarball, and rewrite English/Persian READMEs plus packaged architecture/security docs for accuracy.
+- CI runs Node 22/24 on Linux/Windows and Node 22 on macOS, audits runtime dependencies in CI and release, and retains real-shell and installer smoke coverage.
 
 ## Cross-platform shell runtime
 
@@ -21,7 +42,7 @@
 
 ## Installers, services, and tests
 
-- Rewrite the Unix installer for Linux (glibc/Debian-based) and macOS: use existing Node.js 18+, otherwise verify and install official Node.js LTS, and fall back to a per-user npm prefix without sudo.
+- Rewrite the Unix installer for Linux (glibc/Debian-based) and macOS: use existing Node.js 22.12+, otherwise verify and install official Node.js LTS, and fall back to a per-user npm prefix without sudo.
 - Add a Windows PowerShell installer for Windows PowerShell 5.1 and PowerShell 7: per-user official Node.js zip with SHA-256 verification when needed, npm install with fallback prefix, and cmd/PowerShell next steps.
 - Support `ramcp --version` / `-v`, which the installers and scripts can use for verification.
 - Fix direct `node dist/server/run.js` detection on Windows and paths containing spaces/non-ASCII characters (previously the process exited silently when started this way).

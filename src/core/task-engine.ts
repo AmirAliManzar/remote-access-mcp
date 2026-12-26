@@ -4,7 +4,7 @@ import path from 'node:path';
 import { dataDir } from './platform.js';
 import { AuditLog } from './audit.js';
 import { getAgentProfile, type AgentProfileId } from './agent-profiles.js';
-import { scopeOf } from './policy.js';
+import { scopeOf, MUTATING_TOOLS } from './policy.js';
 import type { AgentResult, AutonomyLevel, TaskContext, TaskState } from './agent-contracts.js';
 
 export interface TaskAction {
@@ -48,6 +48,7 @@ export interface TaskRecord {
   actions: TaskActionRecord[];
   error?: string;
   approvalId?: string;
+  approvedAt?: string;
   context: TaskContext;
 }
 
@@ -128,7 +129,11 @@ function validate(def: TaskDefinition): void {
 function autonomyRank(value: AutonomyLevel): number { return ({ readonly: 0, safe: 1, supervised: 2, autonomous: 3 } as const)[value]; }
 
 function isMutationLike(tool: string): boolean {
-  return new Set(['write_file','edit_file','delete_path','run_command','kill_process','git','sqlite_query','allow_path','deny_path','package_install','package_remove','service_action','schedule_command','cancel_scheduled_task','workspace_snapshot','rollback_changes','run_background','job_cancel','run_parallel','upload_file','change_set_begin','change_set_add','change_set_commit','change_set_rollback','health_watch','health_stop','plugin_install','plugin_remove','context_snapshot','context_clear','approval_decide','task_approve']).has(tool);
+  return MUTATING_TOOLS.has(tool) || tool.startsWith('plugin_') || ['task_approve','task_reject','create_task_plan'].includes(tool);
+}
+
+function taskHasMutation(row: TaskRecord): boolean {
+  return row.actions.some((a) => isMutationLike(a.tool) || (a.verify && isMutationLike(a.verify.tool)) || (a.rollback && isMutationLike(a.rollback.tool)));
 }
 
 export class TaskEngine {
@@ -165,7 +170,7 @@ export class TaskEngine {
   async approve(id: string): Promise<TaskRecord> {
     const row = this.require(id);
     if (row.state !== 'awaiting_approval') throw new Error(`task ${id} is not awaiting approval`);
-    row.state = 'executing'; row.updatedAt = now(); row.approvalId = undefined; this.save(row);
+    row.state = 'executing'; row.updatedAt = now(); row.approvalId = undefined; row.approvedAt = now(); this.save(row);
     return this.execute(row);
   }
 
@@ -179,7 +184,23 @@ export class TaskEngine {
   async resume(id: string): Promise<TaskRecord> {
     const row = this.require(id);
     if (!['queued','executing','verifying','failed'].includes(row.state)) throw new Error(`task ${id} cannot be resumed from ${row.state}`);
-    row.state = row.state === 'failed' ? 'planning' : row.state; row.updatedAt = now(); this.save(row);
+    const hasMutation = taskHasMutation(row);
+    if (row.autonomy === 'readonly' && hasMutation) {
+      row.state = 'failed'; row.error = 'readonly autonomy cannot execute mutating actions'; row.updatedAt = now(); this.save(row); return clone(row);
+    }
+    if (row.autonomy === 'supervised' && hasMutation && !row.approvedAt) {
+      row.state = 'awaiting_approval'; row.approvalId = `task-${crypto.randomUUID().slice(0,12)}`; row.updatedAt = now();
+      if (!row.context.decisions.includes(`approval required: ${row.approvalId}`)) row.context.decisions.push(`approval required: ${row.approvalId}`);
+      this.save(row); return clone(row);
+    }
+    // A persisted running/failed action cannot be completed by a previous
+    // process. Reset it so resume can make progress instead of polling forever.
+    for (const action of row.actions) {
+      if (action.status === 'running' || action.status === 'failed') {
+        action.status = 'pending'; action.attempts = 0; action.error = undefined; action.startedAt = undefined; action.finishedAt = undefined;
+      }
+    }
+    row.state = row.state === 'failed' ? 'planning' : row.state; row.error = undefined; row.updatedAt = now(); this.save(row);
     return this.execute(row);
   }
 
@@ -189,7 +210,7 @@ export class TaskEngine {
     const row = this.require(id);
     if (row.dryRun) return row;
     if (row.state !== 'queued' && row.state !== 'planning') throw new Error(`task ${id} cannot run from ${row.state}`);
-    const hasMutation = row.actions.some(a => isMutationLike(a.tool));
+    const hasMutation = taskHasMutation(row);
     if (row.autonomy === 'readonly' && hasMutation) { row.state = 'failed'; row.error = 'readonly autonomy cannot execute mutating actions'; row.updatedAt = now(); this.save(row); return clone(row); }
     if (row.autonomy === 'supervised' && hasMutation) {
       row.state = 'awaiting_approval'; row.approvalId = `task-${crypto.randomUUID().slice(0,12)}`; row.updatedAt = now();

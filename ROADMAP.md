@@ -145,13 +145,14 @@ the change. No phase publishes or pushes automatically.
       stable-URL option when Tailscale is unreachable from Iran.
 - [ ] Live tailnet smoke verification of Tailscale Funnel/Serve in CI or a
       maintainer-run checklist (unit/fake-CLI tests are automated).
-- [ ] Long-running commands: background jobs + poll (MCP clients time out
-      before a 10-minute deploy does)
-- [ ] Binary file transfer (current tools are text/base64-oriented)
+- [x] Long-running commands: background jobs, parallel work and polling
+      (`run_background`, `run_parallel`, job status/output/cancel/retry).
+- [x] Binary-safe upload/download with SHA-256 and base64 payloads up to
+      32 MiB; `download_file` is exempt from generic context truncation.
 - [ ] Log follow-mode streaming into the chat
 - [ ] WebSocket transport — deferred: no supported client requires it today
 
-## Cross-platform reliability (this branch)
+## Cross-platform reliability (shipped in v5.0.0)
 
 - [x] Explicit shell selection/runtime for bash, zsh, fish, sh, dash, ksh,
       pwsh, Windows PowerShell, cmd; real exit codes, UTF-8, tree-kill timeouts,
@@ -159,8 +160,34 @@ the change. No phase publishes or pushes automatically.
 - [x] Stable Tailscale Funnel/Serve provider with ownership-safe cleanup,
       in-place recovery, conflict refusal and rollback on failed health.
 - [x] Linux/macOS/Windows installer and service argument/quoting hardening.
-- [ ] Real Windows PowerShell 5.1 / PowerShell 7 / cmd.exe test run (CI matrix).
+- [x] Real Windows PowerShell 5.1 / PowerShell 7 / cmd.exe test run in the
+      GitHub Windows CI matrix, including installer smoke tests in both hosts.
+- [x] Real bash, zsh, fish, sh, dash, ksh and PowerShell 7 tests on macOS,
+      Debian 12 and Ubuntu 22.04 (native + container verification).
 - [ ] Real Tailscale tailnet Funnel/Serve test (requires an account; guide §5).
+
+## v5.0.0 hardening and release polish
+
+- [x] Close plugin path traversal (`..`), restrict plugin lifecycle to admin
+      tokens, and require scopes on optional integration proxies/resources.
+- [x] Restrict Git tool to safe inspection without shell and local write verbs
+      only with shell; arbitrary config/output/external-command paths go
+      through run_command approval.
+- [x] Prevent self-approval and background/schedule approval bypass; add
+      operator `ramcp approvals list|approve|reject`.
+- [x] Owner-bound scheduled tasks revalidate live token policy and write audit
+      entries; scheduled runs cannot continue after revocation/read-only.
+- [x] Resolve dangling symlinks in path policy; pin SSRF connections to
+      validated DNS and revalidate redirects; exact per-token rate limits;
+      recursive audit redaction; context truncation exemptions for downloads
+      and job output.
+- [x] Read-only commands no longer create configs; runtime endpoints drive
+      url/status/doctor; token/config import validation; config export default
+      outside the repository with mode 0600; safe update/restart reporting.
+- [x] TUI layout/leak fixes, cross-platform service detection, detached
+      start/tunnel with log tails, foreground stop, token reveal-once flow.
+- [x] Dependency refresh (Node >=22.12) with zero npm advisories and runtime
+      audit gate in CI/release.
 
 ## Non-goals
 

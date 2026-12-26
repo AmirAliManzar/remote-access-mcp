@@ -127,6 +127,7 @@ export function registerChangeTools(server: McpServer, ctx: ToolContext): void {
     description: 'Show a change set and its captured pre-mutation states.',
     inputSchema: { id: z.string() },
   }, async ({ id }) => {
+    assertToolPermitted({ tool: 'change_set_status', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
     const change = findOwned(load(), id, tid);
     if (!change) return { content: [{ type: 'text', text: 'Change set not found.' }], isError: true };
     return { content: [{ type: 'text', text: JSON.stringify(change, null, 2) }] };

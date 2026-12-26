@@ -4,7 +4,7 @@
   Installs remote-access-mcp on Windows (Windows PowerShell 5.1 or PowerShell 7+).
 
 .DESCRIPTION
-  Uses an existing Node.js >= 18 + npm. When Node.js is missing, downloads the
+  Uses an existing Node.js >= 22 + npm. When Node.js is missing, downloads the
   official Node.js 22 LTS Windows zip from nodejs.org, verifies its SHA-256
   checksum and installs it per-user under %LOCALAPPDATA%\Programs\nodejs (no
   administrator rights required). Installs the CLI via npm and prints next steps.
@@ -73,6 +73,22 @@ function Get-NodeMajor {
   } catch { return 0 }
 }
 
+function Test-NodeVersion {
+  param([string]$NodeExe)
+  try {
+    $ErrorActionPreference = 'Continue'
+    $value = & $NodeExe --version 2>$null
+    if (-not $value) { return $false }
+    foreach ($line in @($value)) {
+      if ([string]$line -match '^v?(\d+)\.(\d+)\.') {
+        $major = [int]$Matches[1]; $minor = [int]$Matches[2]
+        return ($major -gt 22) -or ($major -eq 22 -and $minor -ge 12)
+      }
+    }
+    return $false
+  } catch { return $false }
+}
+
 function Add-ToProcessAndUserPath([string]$Directory) {
   $Directory = $Directory.TrimEnd('\')
   if (($env:Path -split ';') -notcontains $Directory) {
@@ -92,13 +108,13 @@ Write-Host ''
 
 $nodeCmd = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue | Select-Object -First 1
-$nodeMajor = 0
-if ($nodeCmd -and $npmCmd) { $nodeMajor = Get-NodeMajor $nodeCmd.Source }
+$nodeCompatible = $false
+if ($nodeCmd -and $npmCmd) { $nodeCompatible = Test-NodeVersion $nodeCmd.Source }
 
-if ($nodeMajor -ge 18) {
+if ($nodeCompatible) {
   Write-Ok "Node.js $(& $nodeCmd.Source --version) and npm are available"
 } else {
-  Write-Warn 'Node.js >= 18 with npm was not found; downloading the official Node.js LTS zip.'
+  Write-Warn 'Node.js >= 22.12 with npm was not found; downloading the official Node.js LTS zip.'
 
   if ($PSVersionTable.PSVersion.Major -lt 6) {
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
@@ -107,14 +123,14 @@ if ($nodeMajor -ge 18) {
   $nodeArch = switch ($arch) {
     'X64'   { 'x64' }
     'Arm64' { 'arm64' }
-    default { Fail "Unsupported Windows architecture '$arch'. Install Node.js >= 18 manually from https://nodejs.org and rerun." }
+    default { Fail "Unsupported Windows architecture '$arch'. Install Node.js >= 22 manually from https://nodejs.org and rerun." }
   }
   $baseUrl = "$NodeMirror/latest-v$NodeLine.x"
   $sumsUrl = "$baseUrl/SHASUMS256.txt"
   try {
     $sums = (Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing).Content
   } catch {
-    Fail "Could not fetch Node.js checksums from $sumsUrl. Check connectivity or install Node.js >= 18 manually, then rerun. $($_.Exception.Message)"
+    Fail "Could not fetch Node.js checksums from $sumsUrl. Check connectivity or install Node.js >= 22 manually, then rerun. $($_.Exception.Message)"
   }
   $archive = ''; $expected = ''
   foreach ($line in ($sums -split "`r?`n")) {
@@ -134,7 +150,7 @@ if ($nodeMajor -ge 18) {
     try {
       Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $zipPath -UseBasicParsing
     } catch {
-      Fail "Failed to download $archive. Check connectivity to $NodeMirror or install Node.js >= 18 manually. $($_.Exception.Message)"
+      Fail "Failed to download $archive. Check connectivity to $NodeMirror or install Node.js >= 22 manually. $($_.Exception.Message)"
     }
     $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) { Fail "SHA-256 mismatch for $archive. Refusing to install an unverified Node.js build." }
@@ -147,7 +163,7 @@ if ($nodeMajor -ge 18) {
     if (-not (Test-Path $nodeExe) -or -not (Test-Path $npmExe)) { Fail "Unexpected Node.js archive layout under $nodeDir." }
     Add-ToProcessAndUserPath $nodeDir
     $nodeMajor = Get-NodeMajor $nodeExe
-    if ($nodeMajor -lt 18) { Fail "The downloaded Node.js build at $nodeDir did not run correctly on this machine (detected major: $nodeMajor)." }
+    if ($nodeMajor -lt 22) { Fail "The downloaded Node.js build at $nodeDir did not run correctly on this machine (detected major: $nodeMajor)." }
     Write-Ok "Installed Node.js $(& $nodeExe --version) to $nodeDir"
   } finally {
     Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -156,8 +172,8 @@ if ($nodeMajor -ge 18) {
 
 $nodeCmd = Get-Command node.exe -ErrorAction Stop | Select-Object -First 1
 $npmCmd = Get-Command npm.cmd -ErrorAction Stop | Select-Object -First 1
-if ((Get-NodeMajor $nodeCmd.Source) -lt 18) {
-  Fail 'The Node.js on PATH is older than 18. Open a new terminal (or install Node.js 22 manually from https://nodejs.org) and rerun.'
+if (-not (Test-NodeVersion $nodeCmd.Source)) {
+  Fail 'The Node.js on PATH is older than 22.12. Open a new terminal (or install Node.js 22.12+ manually from https://nodejs.org) and rerun.'
 }
 
 $installPrefix = (& $npmCmd.Source prefix -g 2>$null | Select-Object -First 1)

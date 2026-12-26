@@ -44,6 +44,8 @@ export interface AutomationEvent {
   /** Prevent an automation action from recursively creating an infinite chain. */
   origin?: 'external' | 'automation';
   depth?: number;
+  /** Manual trigger from automation_trigger bypasses the trigger-source filter (conditions still apply). */
+  manual?: boolean;
 }
 
 const fileName = path.join(dataDir(), 'automations.json');
@@ -182,6 +184,7 @@ export function matchesConditions(rule: AutomationRule, event: AutomationEvent):
 }
 
 function triggerMatches(rule: AutomationRule, event: AutomationEvent): boolean {
+  if (event.manual) return true;
   switch (rule.trigger.type) {
     case 'tool': return !rule.trigger.tool || rule.trigger.tool === event.tool;
     case 'webhook': return !rule.trigger.event || rule.trigger.event === event.type;

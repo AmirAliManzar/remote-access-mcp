@@ -1,17 +1,22 @@
 import blessed from 'blessed';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
-  loadConfig, saveConfig, generateToken, newTokenRecord,
-  configPath, configDir, primaryToken, type RamcpConfig,
+  loadConfig, tryLoadConfig, saveConfig, newTokenRecord,
+  configPath, configDir, type RamcpConfig,
 } from '../core/config.js';
 import { resolveReal } from '../core/policy.js';
-import { readRuntimeState } from '../core/platform.js';
-import { startTunnelProvider, startTunnelAuto, type TunnelProviderName } from '../core/tunnel-providers.js';
+import { readRuntimeState, hasSystemd, isMac, isWindows } from '../core/platform.js';
+import type { TunnelProviderName } from '../core/tunnel-providers.js';
 
 const APP = 'Remote Access MCP';
-const providers: Array<TunnelProviderName | 'auto'> = ['auto', 'tailscale', 'pinggy', 'cloudflare', 'localhostrun', 'nport'];
+const SERVICE_NAME = 'remote-access-mcp';
+const SYSTEMD_FILE = `/etc/systemd/system/${SERVICE_NAME}.service`;
+const LAUNCHD_LABEL = 'ir.amiralimanzar.ramcp';
+const TASK_NAME = 'RemoteAccessMCP';
+const launchdFile = () => path.join(os.homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
 
 type Screen = blessed.Widgets.Screen;
 type Box = blessed.Widgets.BoxElement;
@@ -20,8 +25,19 @@ const glyph = {
   ok: '●',
   off: '○',
   warn: '▲',
-  arrow: '›',
 };
+
+/** Providers offered by the Connection menu (order is shared with the setup wizard). */
+const TUNNEL_CHOICES: Array<{ label: string; args: string[] }> = [
+  { label: 'Auto-select (recommended)', args: ['tunnel', '--provider', 'auto'] },
+  { label: 'Tailscale Funnel — stable public HTTPS', args: ['tunnel', '--stable'] },
+  { label: 'Tailscale Serve — stable, private to tailnet', args: ['tunnel', '--provider', 'tailscale-serve'] },
+  { label: 'Pinggy — quick SSH tunnel', args: ['tunnel', '--provider', 'pinggy'] },
+  { label: 'Cloudflare Quick Tunnel — ephemeral', args: ['tunnel', '--provider', 'cloudflare'] },
+  { label: 'localhost.run — quick SSH tunnel', args: ['tunnel', '--provider', 'localhostrun'] },
+  { label: 'NPort — quick SSH tunnel', args: ['tunnel', '--provider', 'nport'] },
+  { label: 'Direct HTTP — needs a reachable port', args: ['tunnel', '--direct'] },
+];
 
 function makeScreen(): Screen {
   const screen = blessed.screen({
@@ -35,9 +51,15 @@ function makeScreen(): Screen {
   return screen;
 }
 
+function clear(screen: Screen): void {
+  screen.children.slice(0).forEach((c) => c !== screen && c.destroy());
+  // Detach any one-shot global Enter handlers left by a previous screen.
+  screen.program.removeAllListeners('key enter');
+}
+
 function header(screen: Screen, subtitle = ''): Box {
   const title = subtitle && subtitle !== APP ? `${APP}  ${subtitle}` : APP;
-  const box = blessed.box({
+  return blessed.box({
     parent: screen,
     top: 0, left: 0, right: 0, height: 3,
     tags: true,
@@ -45,13 +67,12 @@ function header(screen: Screen, subtitle = ''): Box {
     border: { type: 'line' },
     style: { border: { fg: 'cyan' }, fg: 'white' },
   });
-  return box;
 }
 
-function footer(screen: Screen, text = '↑↓ Navigate   Enter Select   q Quit   Esc Back'): Box {
+function footer(screen: Screen, text = '↑↓ Navigate   Enter Select   q Quit'): Box {
   return blessed.box({
     parent: screen,
-    bottom: 0, left: 0, right: 0, height: 2,
+    bottom: 0, left: 0, right: 0, height: 3,
     content: ` ${text}`,
     border: { type: 'line' },
     style: { border: { fg: 'gray' }, fg: 'gray' },
@@ -75,8 +96,8 @@ function statusLine(label: string, state: 'ok' | 'warn' | 'off', value: string):
   return `${symbol} {bold}${label.padEnd(15)}{/bold} ${value}`;
 }
 
-function dashboard(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
+function dashboard(screen: Screen, notice = ''): void {
+  clear(screen);
   header(screen, 'Remote Access MCP');
   const cfg = loadConfig();
   const rt = readRuntimeState();
@@ -88,38 +109,31 @@ function dashboard(screen: Screen): void {
   overview.setContent([
     '',
     statusLine('MCP Server', running ? 'ok' : 'off', running ? `Running · PID ${rt!.pid}` : 'Stopped'),
-    statusLine('Connection', running ? 'ok' : 'off', running ? 'Ready' : 'Offline'),
-    statusLine('Tunnel', tunnel ? 'ok' : direct ? 'ok' : 'off', tunnel ? 'Connected' : direct ? 'Direct HTTP' : 'Not connected'),
+    statusLine('Connection', running ? 'ok' : 'off', running ? 'Listening locally' : 'Offline'),
+    statusLine('Tunnel', tunnel ? 'ok' : direct ? 'ok' : 'off', tunnel ? 'Public URL assigned' : direct ? 'Direct HTTP' : 'Not connected'),
     statusLine('Authentication', cfg.tokens.length ? 'ok' : 'warn', cfg.tokens.length ? `${cfg.tokens.length} token(s)` : 'No tokens'),
     statusLine('Audit', cfg.audit.enabled ? 'ok' : 'warn', cfg.audit.enabled ? 'Enabled' : 'Disabled'),
     '',
-    `{gray-fg}${cfg.host}:${cfg.port}${cfg.mcp_path}{/gray-fg}`,
+    `{gray-fg}${cfg.host}:${cfg.port}${cfg.mcp_path}${running ? '  ·  live runtime is authoritative' : ''}{/gray-fg}`,
   ].join('\n'));
 
   const publicBox = card(screen, 'PUBLIC ENDPOINT', 4, '51%', '48%', 11);
   const publicUrl = rt?.tunnel_url || rt?.direct_url || (cfg.public_host ? `https://${cfg.public_host}${cfg.mcp_path}` : '—');
   const endpointState = rt?.tunnel_url || rt?.direct_url ? 'Live runtime endpoint' : cfg.public_host ? 'Configured endpoint · server currently stopped' : 'No public endpoint configured';
-  publicBox.setContent(`\n {bold}{cyan-fg}${publicUrl}{/cyan-fg}{/bold}\n\n {gray-fg}${endpointState}{/gray-fg}`);
+  publicBox.setContent(`\n {bold}{cyan-fg}${publicUrl}{/cyan-fg}{/bold}\n\n {gray-fg}${endpointState}{/gray-fg}\n\n {gray-fg}Full connector URL includes your token: \`ramcp url\`{/gray-fg}`);
 
   const menu = blessed.list({
     parent: screen, top: 16, left: 1, width: '98%', height: 10,
     label: ' MENU ', border: { type: 'line' },
     keys: true, vi: false, mouse: false,
-    items: [
-      'Server',
-      'Connection',
-      'Access',
-      'System',
-      'Setup',
-      'Quit',
-    ],
+    items: ['Server', 'Connection', 'Access', 'System', 'Setup', 'Quit'],
     style: {
       border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true },
       item: { fg: 'white', bold: false },
     },
     tags: true,
   });
-  footer(screen);
+  footer(screen, notice || undefined);
   screen.append(menu);
   menu.focus();
   menu.on('select', (_item, index) => {
@@ -133,22 +147,54 @@ function dashboard(screen: Screen): void {
   screen.render();
 }
 
+function nodeLaunchArgs(args: string[]): string[] {
+  return [...process.execArgv, process.argv[1], ...args];
+}
+
+function readLogTail(log: string, maxBytes = 4000): string {
+  try {
+    const size = fs.statSync(log).size;
+    const length = Math.min(size, maxBytes);
+    const fd = fs.openSync(log, 'r');
+    try {
+      const buf = Buffer.alloc(length);
+      fs.readSync(fd, buf, 0, length, size - length);
+      return buf.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return ''; }
+}
+
+function readLogSince(log: string, offset: number, maxBytes = 16000): string {
+  try {
+    const size = fs.statSync(log).size;
+    if (size <= offset) return '';
+    const length = Math.min(size - offset, maxBytes);
+    const fd = fs.openSync(log, 'r');
+    try {
+      const buf = Buffer.alloc(length);
+      fs.readSync(fd, buf, 0, length, size - length);
+      return buf.toString('utf8');
+    } finally { fs.closeSync(fd); }
+  } catch { return ''; }
+}
+
 function runCommand(screen: Screen, args: string[]): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
+  clear(screen);
   const box = card(screen, 'OPERATION', 4, 2, '96%', 20);
   const startedAt = Date.now();
   const commandText = `ramcp ${args.join(' ')}`;
   footer(screen, `Running: ${commandText.slice(0, 90)}`);
-  const bin = process.argv[1];
   let output = '';
   let finished = false;
   const append = (data: Buffer | string) => {
     output += data.toString();
-    box.setContent(`\n{gray-fg}$ ${commandText}{/gray-fg}\n\n${output.slice(-14000)}`);
+    // Raw command output must not be interpreted as blessed colour markup.
+    const safe = output.replace(/\{/g, '\\{');
+    box.setContent(`\n{gray-fg}$ ${commandText}{/gray-fg}\n\n${safe.slice(-14000)}`);
     screen.render();
   };
   try {
-    const child = spawn(process.execPath, [bin, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+    const child = spawn(process.execPath, nodeLaunchArgs(args), { stdio: ['ignore', 'pipe', 'pipe'], env: process.env, windowsHide: true });
     child.stdout.on('data', append);
     child.stderr.on('data', append);
     child.on('error', (error: Error) => {
@@ -171,20 +217,108 @@ function showOperationResult(screen: Screen, box: Box, commandText: string, outp
   const ok = code === 0 && !error;
   const reportId = `${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`;
   const detail = error?.message || (code === null ? 'process ended without an exit code' : `exit code ${code}`);
-  const cleanOutput = output.trim() || '(no output)';
+  const cleanOutput = (output.trim() || '(no output)').replace(/\{/g, '\\{');
   const color = ok ? 'green-fg' : 'red-fg';
   const state = ok ? '✓ Completed successfully' : '✗ Operation failed';
-  box.setContent(`\n{gray-fg}$ ${commandText}{/gray-fg}\n\n${cleanOutput.slice(-11000)}\n\n{${color}}${state}{/${color}}\n\n{bold}Report ID:{/bold} ${reportId}\n{bold}Exit:{/bold} ${code === null ? 'n/a' : code}\n{bold}Time:{/bold} ${elapsedMs}ms${error ? `\n{bold}Error:{/bold} ${detail}` : ''}\n\n{gray-fg}Send the Report ID and this output when reporting a failure.{/gray-fg}`);
+  box.setContent(`\n{gray-fg}$ ${commandText}{/gray-fg}\n\n${cleanOutput.slice(-11000)}\n\n{${color}}${state}{/${color}}\n\n{bold}Report ID:{/bold} ${reportId}\n{bold}Exit:{/bold} ${code === null ? 'n/a' : code}\n{bold}Time:{/bold} ${elapsedMs}ms${error ? `\n{bold}Error:{/bold} ${detail.replace(/\{/g, '\\{')}` : ''}\n\n{gray-fg}Send the Report ID and this output when reporting a failure.{/gray-fg}`);
   footer(screen, 'Enter Back   q Quit');
   screen.onceKey('enter', () => dashboard(screen));
   screen.render();
 }
 
+function showNotice(screen: Screen, title: string, body: string, isError = false): void {
+  clear(screen);
+  header(screen, title);
+  const box = card(screen, isError ? 'ACTION NEEDED' : 'NOTICE', 5, 3, '94%', 13);
+  box.setContent(`\n ${body.replace(/\{/g, '\\{')}`);
+  footer(screen, 'Enter Back   q Quit');
+  screen.onceKey('enter', () => dashboard(screen));
+  screen.render();
+}
+
+function serviceInstalled(): boolean {
+  try {
+    if (hasSystemd()) return fs.existsSync(SYSTEMD_FILE);
+    if (isMac()) return fs.existsSync(launchdFile());
+    if (isWindows()) {
+      execFileSync('schtasks', ['/query', '/tn', TASK_NAME], { stdio: 'ignore', windowsHide: true });
+      return true;
+    }
+  } catch { /* not installed / manager unavailable */ }
+  return false;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Start `ramcp start` or `ramcp tunnel` as a detached process. The long-lived
+ * gateway must never block the TUI event loop. Output is appended to
+ * gateway.log inside the config directory and tails are shown on failure.
+ */
+async function startDetached(screen: Screen, args: string[], label: string): Promise<void> {
+  clear(screen);
+  const log = path.join(configDir(), 'gateway.log');
+  fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
+  const beforeSize = fs.existsSync(log) ? fs.statSync(log).size : 0;
+  const box = card(screen, label.toUpperCase(), 5, 3, '94%', 11);
+  box.setContent(`\n {yellow-fg}Starting in the background…{/yellow-fg}\n\n Command: ramcp ${args.join(' ')}\n Log file: ${log}`);
+  footer(screen, 'Please wait — this does not block the interface');
+  screen.render();
+  const startedAt = Date.now();
+  const commandText = `ramcp ${args.join(' ')}`;
+  type DetachedExit = { code?: number | null; signal?: NodeJS.Signals | null; error?: Error };
+  const exitState: { value: DetachedExit | null } = { value: null };
+  let child: ReturnType<typeof spawn>;
+  try {
+    const fd = fs.openSync(log, 'a', 0o600);
+    try {
+      child = spawn(process.execPath, nodeLaunchArgs(args), {
+        cwd: process.cwd(), env: process.env, detached: true, windowsHide: true,
+        stdio: ['ignore', fd, fd],
+      });
+    } finally { fs.closeSync(fd); }
+    child.once('error', (error: Error) => { exitState.value = { error }; });
+    child.once('exit', (code, signal) => { exitState.value = { code, signal }; });
+    child.unref();
+  } catch (error) {
+    showOperationResult(screen, box, commandText, readLogTail(log), null, error instanceof Error ? error : new Error(String(error)), Date.now() - startedAt);
+    return;
+  }
+  const wantsTunnel = args.includes('--tunnel') || args.includes('--direct');
+  const deadline = Date.now() + (wantsTunnel ? 20_000 : 8_000);
+  let rt = null as ReturnType<typeof readRuntimeState>;
+  while (Date.now() < deadline) {
+    await sleep(150);
+    if (exitState.value) break;
+    rt = readRuntimeState();
+    if (rt && rt.pid === child.pid) {
+      if (!wantsTunnel || rt.tunnel_url || rt.direct_url) break;
+    }
+  }
+  const newOutput = readLogSince(log, beforeSize);
+  const exited = exitState.value as DetachedExit | null;
+  if (exited) {
+    const error = exited.error || new Error(exited.signal ? `terminated by signal ${exited.signal}` : `exited with code ${exited.code} before the gateway became ready`);
+    showOperationResult(screen, box, commandText, newOutput || readLogTail(log), exited.code ?? null, error, Date.now() - startedAt);
+    return;
+  }
+  if (rt && rt.pid === child.pid) {
+    const pending = wantsTunnel && !rt.tunnel_url && !rt.direct_url;
+    dashboard(screen, pending
+      ? `● Gateway started (PID ${rt.pid}); the tunnel is still connecting. Reopen Server → Refresh in a moment.`
+      : `● Gateway started in background · PID ${rt.pid} · logs: ${log}`);
+    return;
+  }
+  showOperationResult(screen, box, commandText, newOutput || readLogTail(log), null, new Error('Gateway did not report a ready endpoint before the timeout.'), Date.now() - startedAt);
+}
+
 function sectionMenu(screen: Screen, title: string, items: string[], actions: Array<() => void>): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
+  clear(screen);
   header(screen, title);
   const list = blessed.list({
-    parent: screen, top: 5, left: 3, width: '94%', height: Math.min(items.length + 4, 16),
+    parent: screen, top: 5, left: 3, width: '94%', height: Math.min(items.length + 3, 17),
     label: ` ${title.toUpperCase()} `, border: { type: 'line' }, keys: true, tags: true,
     items,
     style: { border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true }, item: { fg: 'white' } },
@@ -193,27 +327,51 @@ function sectionMenu(screen: Screen, title: string, items: string[], actions: Ar
   list.on('select', (_item, index) => actions[index]?.());
 }
 
+function privilegedOrRun(screen: Screen, args: string[]): void {
+  if (hasSystemd() && process.getuid?.() !== 0) {
+    showNotice(screen, 'Administrator Required', `This action manages a systemd unit and needs root.\n\nQuit the TUI and run:\n\n  sudo ramcp ${args.join(' ')}\n\nYour configuration is per-user; keep using the same terminal account for CLI setup.`);
+    return;
+  }
+  runCommand(screen, args);
+}
+
 function serverMenu(screen: Screen): void {
-  const installed = (() => { try { return fs.existsSync('/etc/systemd/system/remote-access-mcp.service'); } catch { return false; } })();
-  const items = installed
-    ? ['Start MCP', 'Restart MCP', 'Stop MCP', 'Service Status', 'Refresh Dashboard', 'Back']
-    : ['Start MCP (foreground)', 'Install Service', 'Refresh Dashboard', 'Back'];
-  const actions = installed
-    ? [
-        () => runCommand(screen, ['service', 'start']),
-        () => runCommand(screen, ['service', 'restart']),
-        () => runCommand(screen, ['service', 'stop']),
-        () => runCommand(screen, ['service', 'status']),
-        () => dashboard(screen),
-        () => dashboard(screen),
-      ]
-    : [
-        () => runCommand(screen, ['start']),
-        () => runCommand(screen, ['service', 'install']),
-        () => dashboard(screen),
-        () => dashboard(screen),
-      ];
-  sectionMenu(screen, 'Server', items, actions);
+  const installed = serviceInstalled();
+  const rt = readRuntimeState();
+  if (installed) {
+    sectionMenu(screen, 'Server', [
+      'Start MCP service',
+      'Restart MCP service',
+      'Stop MCP service',
+      'Service Status',
+      'Stop background gateway (non-service)',
+      'Refresh Dashboard',
+      'Back',
+    ], [
+      () => privilegedOrRun(screen, ['service', 'start']),
+      () => privilegedOrRun(screen, ['service', 'restart']),
+      () => privilegedOrRun(screen, ['service', 'stop']),
+      () => runCommand(screen, ['service', 'status']),
+      () => runCommand(screen, ['stop']),
+      () => dashboard(screen),
+      () => dashboard(screen),
+    ]);
+    return;
+  }
+  if (rt) {
+    sectionMenu(screen, 'Server', ['Stop background gateway', 'Refresh Dashboard', 'Back'], [
+      () => runCommand(screen, ['stop']),
+      () => dashboard(screen),
+      () => dashboard(screen),
+    ]);
+    return;
+  }
+  sectionMenu(screen, 'Server', ['Start MCP in background', 'Install autostart service', 'Refresh Dashboard', 'Back'], [
+    () => { void startDetached(screen, ['start'], 'Start MCP'); },
+    () => privilegedOrRun(screen, ['service', 'install']),
+    () => dashboard(screen),
+    () => dashboard(screen),
+  ]);
 }
 
 function systemMenu(screen: Screen): void {
@@ -226,44 +384,48 @@ function systemMenu(screen: Screen): void {
 }
 
 function tunnelMenu(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
-  header(screen, 'Tunnel & Connection');
-  const list = blessed.list({
-    parent: screen, top: 5, left: 3, width: '94%', height: 14,
-    label: ' PROVIDER ', border: { type: 'line' }, keys: true,
-    items: ['Auto-select', 'Tailscale Funnel (stable public HTTPS)', 'Pinggy', 'Cloudflare', 'localhost.run', 'NPort', 'Direct HTTP', 'Back'],
-    style: { border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true } },
-  });
-  footer(screen);
-  screen.append(list); list.focus(); screen.render();
-  list.on('select', (_item, index) => {
-    if (index === 7) dashboard(screen);
-    else if (index === 6) runCommand(screen, ['tunnel', '--direct']);
-    else runCommand(screen, ['tunnel', '--provider', providers[index]]);
-  });
+  const rt = readRuntimeState();
+  if (rt) {
+    sectionMenu(screen, 'Connection', ['Stop running gateway', 'Keep current connection', 'Back'], [
+      () => runCommand(screen, ['stop']),
+      () => dashboard(screen),
+      () => dashboard(screen),
+    ]);
+    return;
+  }
+  const items = [...TUNNEL_CHOICES.map((c) => c.label), 'Back'];
+  const actions = [...TUNNEL_CHOICES.map((c) => () => { void startDetached(screen, c.args, 'Open Connection'); }), () => dashboard(screen)];
+  sectionMenu(screen, 'Connection', items, actions);
 }
 
-function input(screen: Screen, title: string, value: string, done: (value: string) => void): void {
-  const box = card(screen, title, 7, 8, '84%', 7);
-  box.setContent('\n  Enter value:');
-  const text = blessed.textbox({ parent: box, top: 2, left: 2, right: 2, height: 3,
-    inputOnFocus: true, value, keys: true, border: { type: 'line' }, style: { border: { fg: 'cyan' }, focus: { border: { fg: 'green' } } } });
-  footer(screen, 'Enter Confirm   Esc Cancel');
+function input(screen: Screen, title: string, value: string, done: (value: string) => void, cancel: () => void): void {
+  const box = card(screen, title, 11, 4, '92%', 7);
+  box.setContent('\n  Path to allow (leave empty for no filesystem access):');
+  const text = blessed.textbox({
+    parent: box, top: 2, left: 2, right: 2, height: 3,
+    inputOnFocus: true, value, keys: true, border: { type: 'line' },
+    style: { border: { fg: 'cyan' }, focus: { border: { fg: 'green' } } },
+  });
+  footer(screen, 'Enter Confirm   Esc Cancel (nothing is written until you finish setup)');
   text.focus(); screen.render();
-  text.on('submit', (v: string) => done(v.trim()));
-  text.on('cancel', () => dashboard(screen));
+  text.once('submit', (v: string) => done(v.trim()));
+  text.once('cancel', () => cancel());
 }
 
 function wizard(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
-  header(screen, 'First-time Setup Wizard');
-  const cfgExists = fs.existsSync(configPath());
-  if (cfgExists) {
-    const cfg = loadConfig();
-    const box = card(screen, 'SETUP', 5, 3, '94%', 13);
-    box.setContent(`\n {bold}Remote Access MCP is already configured.{/bold}\n\n Config: {cyan-fg}${configPath()}{/cyan-fg}\n Tokens: ${cfg.tokens.length}\n Endpoint: ${cfg.host}:${cfg.port}${cfg.mcp_path}\n\n Re-run setup and keep the existing token?`);
-    const list = blessed.list({ parent: box, top: 8, left: 2, width: '96%', height: 4, keys: true, items: ['Continue setup', 'Back'], style: { selected: { bg: 'cyan', fg: 'black', bold: true } } });
-    screen.append(list); list.focus(); footer(screen); screen.render();
+  clear(screen);
+  header(screen, fs.existsSync(configPath()) ? 'Setup · Existing Installation' : 'First-time Setup');
+  const existing = tryLoadConfig();
+  if (existing) {
+    const cfg = existing;
+    const box = card(screen, 'SETUP', 5, 3, '94%', 9);
+    box.setContent(`\n {bold}Remote Access MCP is already configured.{/bold}\n\n Config: {cyan-fg}${configPath()}{/cyan-fg}\n Tokens: ${cfg.tokens.length}\n Endpoint: ${cfg.host}:${cfg.port}${cfg.mcp_path}\n\n Continue to add another allowed directory?`);
+    const list = blessed.list({
+      parent: screen, top: 16, left: 6, width: '88%', height: 5, keys: true,
+      items: ['Continue setup', 'Back'], border: { type: 'line' },
+      style: { border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true } },
+    });
+    footer(screen); screen.append(list); list.focus(); screen.render();
     list.once('select', (_x, i) => i === 0 ? setupPaths(screen, cfg) : dashboard(screen));
     return;
   }
@@ -275,73 +437,98 @@ function wizard(screen: Screen): void {
 }
 
 function setupPaths(screen: Screen, cfg: RamcpConfig): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
-  header(screen, 'Setup · Access');
-  const info = card(screen, 'ACCESS', 5, 3, '94%', 8);
-  info.setContent('\n Choose the first directory the MCP token can access.\n Leave empty to finish with no filesystem access.');
-  input(screen, 'Allowed Directory', '', value => {
-    if (value) {
-      const p = resolveReal(value);
-      if (!cfg.tokens.length) cfg.tokens.push(newTokenRecord({ name: 'default', allowed_paths: [p] }));
-      else if (!cfg.tokens[0].allowed_paths.includes(p)) cfg.tokens[0].allowed_paths.push(p);
+  clear(screen);
+  header(screen, 'Setup · Step 1 of 3 · Access');
+  const info = card(screen, 'ACCESS', 4, 4, '92%', 6);
+  info.setContent('\n Choose the first directory the default token may access.\n You can grant more paths later with `ramcp policy allow <dir>`.');
+  input(screen, 'Allowed Directory', '', (value) => {
+    if (cfg.tokens.length) {
+      const t = cfg.tokens[0];
+      if (value) {
+        const p = resolveReal(value);
+        if (!t.allowed_paths.includes(p)) t.allowed_paths.push(p);
+      }
+    } else {
+      const paths = value ? [resolveReal(value)] : [];
+      cfg.tokens.push(newTokenRecord({ name: 'default', allowed_paths: paths }));
     }
-    if (!cfg.tokens.length) cfg.tokens.push(newTokenRecord({ name: 'default', allowed_paths: [] }));
+    if (value === '') {
+      // Explicit empty input preserves existing paths in the existing-config path.
+      if (!cfg.tokens.length) cfg.tokens.push(newTokenRecord({ name: 'default', allowed_paths: [] }));
+    }
     saveConfig(cfg);
     setupTunnel(screen);
-  });
+  }, () => process.exit(0));
 }
 
 function setupTunnel(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
-  header(screen, 'Setup · Connection');
-  const list = blessed.list({ parent: screen, top: 6, left: 4, width: '92%', height: 11,
+  clear(screen);
+  header(screen, 'Setup · Step 2 of 3 · Connection');
+  const items = ['Local only (add a tunnel later)', ...TUNNEL_CHOICES.map((c) => c.label)];
+  const list = blessed.list({
+    parent: screen, top: 5, left: 4, width: '92%', height: Math.min(items.length + 3, 16),
     label: ' How should the gateway connect? ', border: { type: 'line' }, keys: true,
-    items: ['Local only', 'Auto-select public tunnel', 'Tailscale Funnel (stable public HTTPS)', 'Pinggy', 'Cloudflare', 'localhost.run', 'NPort'],
-    style: { border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true } } });
+    items,
+    style: { border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true }, item: { fg: 'white' } },
+  });
   footer(screen); screen.append(list); list.focus(); screen.render();
   list.once('select', (_x, index) => {
-    if (index === 0) finishWizard(screen, false);
-    else finishWizard(screen, true, index === 1 ? 'auto' : providers[index - 1]);
+    if (index === 0) finishWizard(screen, ['start']);
+    else finishWizard(screen, TUNNEL_CHOICES[index - 1].args);
   });
 }
 
-function finishWizard(screen: Screen, tunnel: boolean, provider?: TunnelProviderName | 'auto'): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
-  header(screen, 'Setup · Complete');
-  const box = card(screen, 'READY', 5, 3, '94%', 13);
-  box.setContent('\n {bold}{green-fg}✓ Remote Access MCP configuration saved{/green-fg}{/bold}\n\n Start the MCP server now?');
-  const list = blessed.list({ parent: box, top: 6, left: 2, width: '96%', height: 5, keys: true,
-    items: ['Start now', 'Open dashboard', 'Exit'], style: { selected: { bg: 'cyan', fg: 'black', bold: true } } });
+function finishWizard(screen: Screen, startArgs: string[]): void {
+  clear(screen);
+  header(screen, 'Setup · Step 3 of 3 · Ready');
+  const box = card(screen, 'READY', 4, 3, '94%', 11);
+  const cfg = loadConfig();
+  box.setContent(`\n {bold}{green-fg}✓ Remote Access MCP configuration saved{/green-fg}{/bold}\n\n Config: ${configPath()}\n Tokens: ${cfg.tokens.length} · Paths: ${cfg.tokens[0]?.allowed_paths.length || 0}\n\n {gray-fg}Starting runs the gateway in the background, so this interface stays responsive.{/gray-fg}\n\n Start the MCP server now?`);
+  const list = blessed.list({
+    parent: screen, top: 17, left: 5, width: '90%', height: 5, keys: true, border: { type: 'line' },
+    items: ['Start now', 'Open dashboard', 'Exit'],
+    style: { border: { fg: 'gray' }, selected: { bg: 'cyan', fg: 'black', bold: true }, item: { fg: 'white' } },
+  });
   screen.append(list); list.focus(); footer(screen); screen.render();
   list.once('select', (_x, index) => {
-    if (index === 0) runCommand(screen, tunnel ? ['start', '--tunnel', '--provider', provider!] : ['start']);
+    if (index === 0) { void startDetached(screen, startArgs, 'Start MCP'); }
     else if (index === 1) dashboard(screen);
     else process.exit(0);
   });
 }
 
 function tokenMenu(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
+  clear(screen);
   header(screen, 'Tokens & Access');
   const cfg = loadConfig();
   const box = card(screen, 'TOKENS', 4, 2, '96%', 17);
-  const lines = cfg.tokens.map(t => ` {green-fg}${glyph.ok}{/green-fg} {bold}${t.name}{/bold}  ${t.id}  paths:${t.allowed_paths.length}  shell:${t.shell_enabled ? 'on' : 'off'}`);
-  box.setContent(`\n${lines.join('\n')}\n\n {gray-fg}Tokens are intentionally masked here. Use the CLI for full token operations.{/gray-fg}`);
-  const list = blessed.list({ parent: screen, top: 22, left: 2, width: '96%', height: 4, keys: true, items: ['Generate new token', 'Back'], style: { selected: { bg: 'cyan', fg: 'black', bold: true } } });
+  const lines = cfg.tokens.slice(0, 10).map((t) => ` {green-fg}${glyph.ok}{/green-fg} {bold}${t.name}{/bold}  ${t.id}  paths:${t.allowed_paths.length}  shell:${t.shell_enabled ? 'on' : 'off'}`);
+  if (cfg.tokens.length > 10) lines.push(` … and ${cfg.tokens.length - 10} more (use ramcp token list)`);
+  box.setContent(`\n${lines.join('\n')}\n\n {gray-fg}Existing tokens stay masked. Creating a token reveals its secret once on this screen; press Enter when you have stored it.{/gray-fg}`);
+  const list = blessed.list({
+    parent: screen, top: 22, left: 2, width: '96%', height: 4, keys: true,
+    items: ['Generate new token', 'Back'],
+    style: { selected: { bg: 'cyan', fg: 'black', bold: true }, item: { fg: 'white' } },
+  });
   screen.append(list); list.focus(); footer(screen); screen.render();
+  let generated = false;
   list.on('select', (_x, i) => {
-    if (i === 1) dashboard(screen);
-    else {
-      const rec = newTokenRecord({ name: `token-${cfg.tokens.length + 1}`, allowed_paths: [] });
-      cfg.tokens.push(rec); saveConfig(cfg);
-      box.setContent(`\n {green-fg}✓ New token created{/green-fg}\n\n Name: ${rec.name}\n Token: {bold}${rec.token}{/bold}\n\n Store it securely — it will not be shown again here.`);
-      screen.render();
-    }
+    if (generated || i === 1) { dashboard(screen); return; }
+    let n = cfg.tokens.length + 1;
+    while (cfg.tokens.some((t) => t.name === `token-${n}`)) n++;
+    const rec = newTokenRecord({ name: `token-${n}`, allowed_paths: [] });
+    cfg.tokens.push(rec); saveConfig(cfg);
+    box.setContent(`\n {bold}{green-fg}✓ New token created{/green-fg}{/bold}\n\n Name: {bold}${rec.name}{/bold}\n Token:\n {bold}{cyan-fg}${rec.token}{/cyan-fg}{/bold}\n\n Store it securely — the full secret is only shown here.\n Permissions: no filesystem paths, shell off, all tools. Adjust with:\n  ramcp policy allow <dir> --token ${rec.id}\n  ramcp policy scopes <groups> --token ${rec.id}`);
+    list.setItems(['Done']);
+    list.select(0);
+    generated = true;
+    footer(screen, 'Done — press Enter to return to the dashboard');
+    screen.render();
   });
 }
 
 function diagnostics(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
+  clear(screen);
   header(screen, 'Diagnostics');
   const cfg = loadConfig(); const rt = readRuntimeState();
   const box = card(screen, 'HEALTH CHECK', 4, 2, '96%', 19);
@@ -350,23 +537,34 @@ function diagnostics(screen: Screen): void {
     statusLine('MCP Server', rt ? 'ok' : 'warn', rt ? `Running · ${rt.pid}` : 'Not running'),
     statusLine('Authentication', cfg.tokens.length ? 'ok' : 'warn', `${cfg.tokens.length} token(s)`),
     statusLine('Audit logging', cfg.audit.enabled ? 'ok' : 'warn', cfg.audit.enabled ? 'Enabled' : 'Disabled'),
-    statusLine('Filesystem', cfg.tokens.some(t => t.allowed_paths.length) ? 'ok' : 'warn', `${cfg.tokens.reduce((n,t) => n+t.allowed_paths.length,0)} allowed path(s)`),
+    statusLine('Filesystem', cfg.tokens.some(t => t.allowed_paths.length) ? 'ok' : 'warn', `${cfg.tokens.reduce((n, t) => n + t.allowed_paths.length, 0)} allowed path(s)`),
     statusLine('Tunnel', rt?.tunnel_url ? 'ok' : 'off', rt?.tunnel_url || 'Not connected'),
+    statusLine('Autostart service', serviceInstalled() ? 'ok' : 'off', serviceInstalled() ? 'Installed' : 'Not installed'),
   ];
   box.setContent(`\n ${diagnosticLines.join('\n ')}\n\n {gray-fg}For provider-level diagnostics use \`ramcp doctor\` from the shell.{/gray-fg}`);
-  footer(screen, 'Enter Back   q Quit'); screen.key('enter', () => dashboard(screen)); screen.render();
+  footer(screen, 'Enter Back   q Quit'); screen.onceKey('enter', () => dashboard(screen)); screen.render();
 }
 
 function logs(screen: Screen): void {
-  screen.children.slice(0).forEach(c => c !== screen && c.destroy());
+  clear(screen);
   header(screen, 'Logs');
   const box = card(screen, 'RECENT OUTPUT', 4, 2, '96%', 19);
-  box.setContent('\n {gray-fg}Use `ramcp service logs -f` for the live service journal.\n\nThe TUI deliberately does not stream a second copy of the service here.{/gray-fg}');
-  footer(screen, 'Enter Back   q Quit'); screen.key('enter', () => dashboard(screen)); screen.render();
+  box.setContent('\n {gray-fg}Use `ramcp service logs -f` for the live service journal.\n\nBackground processes started by the TUI write to the gateway log;\nthe TUI deliberately does not stream a second copy of the service here.{/gray-fg}');
+  footer(screen, 'Enter Back   q Quit'); screen.onceKey('enter', () => dashboard(screen)); screen.render();
 }
 
 export function launchTui(): void {
   const screen = makeScreen();
-  if (!fs.existsSync(configPath())) wizard(screen);
+  const cols = Number(screen.width), rows = Number(screen.height);
+  if (cols < 88 || rows < 30) {
+    clear(screen);
+    header(screen, 'Terminal Too Small');
+    const box = card(screen, 'RESIZE REQUIRED', 4, 2, '96%', 9);
+    box.setContent(`\n Remote Access MCP needs at least 88 columns × 30 rows.\n Current size: ${cols} × ${rows}.\n\n Resize the terminal, then quit (q) and run \`ramcp\` again.`);
+    footer(screen, 'q Quit');
+    screen.render();
+    return;
+  }
+  if (!tryLoadConfig()) wizard(screen);
   else dashboard(screen);
 }

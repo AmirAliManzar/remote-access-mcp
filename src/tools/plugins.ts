@@ -32,6 +32,7 @@ const MAX_TOOL_COUNT = 64;
 const MAX_TOOL_SCHEMA_BYTES = 64 * 1024;
 const PLUGIN_TIMEOUT_MS = 15_000;
 const ALLOWED_PERMISSIONS = new Set(['fs.read', 'fs.write', 'process']);
+const PLUGIN_NAME = /^[a-zA-Z0-9](?:[a-zA-Z0-9._-]{0,62}[a-zA-Z0-9])?$/;
 const LOCK_FILE = () => path.join(root(), 'plugins.lock.json');
 const LOCK_GUARD = () => path.join(root(), '.plugins.lock.guard');
 const root = () => path.join(dataDir(), 'plugins');
@@ -53,11 +54,27 @@ function withPluginLock<T>(fn: () => T): T {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
-  try { return fn(); } finally { fs.closeSync(fd); fs.unlinkSync(guard); }
+  try { return fn(); } finally {
+    fs.closeSync(fd);
+    // A remove/install failure must not mask the original error or leave the
+    // registry permanently locked. The guard may already be gone.
+    try { fs.unlinkSync(guard); } catch (error: any) { if (error?.code !== 'ENOENT') throw error; }
+  }
+}
+
+function validatePluginName(name: string): string {
+  // `.` and `..` used to pass the old character-class check and resolved to
+  // the plugins directory (or its parent). Names are single path segments.
+  if (typeof name !== 'string' || !PLUGIN_NAME.test(name)) throw new Error('Invalid plugin name.');
+  return name;
 }
 
 function pluginDir(name: string): string {
-  return path.join(root(), name.replace(/[^a-zA-Z0-9._-]/g, '_'));
+  const safe = validatePluginName(name);
+  const base = path.resolve(root());
+  const dir = path.resolve(base, safe);
+  if (path.dirname(dir) !== base) throw new Error('Plugin path escapes the plugin directory.');
+  return dir;
 }
 
 function safeEntry(m: Manifest): string | null {
@@ -72,7 +89,7 @@ function safeEntry(m: Manifest): string | null {
 function validateManifest(raw: unknown): Manifest {
   if (!raw || typeof raw !== 'object') throw new Error('Invalid plugin manifest.');
   const m = raw as Partial<Manifest>;
-  if (typeof m.name !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(m.name)) throw new Error('Invalid plugin name.');
+  if (typeof m.name !== 'string' || !PLUGIN_NAME.test(m.name)) throw new Error('Invalid plugin name.');
   if (typeof m.version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(m.version)) throw new Error('Invalid plugin version.');
   if (typeof m.entry !== 'string' || !m.entry || path.isAbsolute(m.entry)) throw new Error('Invalid plugin entry.');
   if (m.permissions !== undefined && (!Array.isArray(m.permissions) || m.permissions.some(p => typeof p !== 'string' || !ALLOWED_PERMISSIONS.has(p)))) {
@@ -152,6 +169,13 @@ function assertPluginAccess(ctx: ToolContext, m: Manifest): void {
   }
   if (m.scopes?.some(s => ctx.token.scopes.length && !ctx.token.scopes.includes(s))) {
     throw new Error(`Plugin ${m.name} requires unavailable token scopes.`);
+  }
+}
+
+/** Installing or removing native local code is an administrative operation. */
+function assertPluginAdmin(ctx: ToolContext, tool: string): void {
+  if (ctx.token.role !== 'admin') {
+    throw new Error(`${tool} requires a token with the admin role. Create one with \`ramcp token add --name <name> --role admin --shell\`.`);
   }
 }
 
@@ -288,6 +312,7 @@ export function registerPluginTools(server: McpServer, ctx: ToolContext): void {
     inputSchema: { source: z.string() },
   }, async ({ source }) => {
     assertToolPermitted({ tool: 'plugin_install', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
+    assertPluginAdmin(ctx, 'plugin_install');
     const src = path.resolve(source);
     assertAllowed({ allowed_paths: ctx.token.allowed_paths, denied_paths: ctx.token.denied_paths, shell_enabled: ctx.token.shell_enabled }, src);
     if (!fs.existsSync(src) || !fs.statSync(src).isDirectory()) return { content: [{ type: 'text', text: 'Plugin source directory not found.' }], isError: true };
@@ -331,9 +356,10 @@ export function registerPluginTools(server: McpServer, ctx: ToolContext): void {
 
   server.registerTool('plugin_remove', {
     description: 'Remove an installed local plugin and its integrity record.',
-    inputSchema: { name: z.string().regex(/^[a-zA-Z0-9._-]+$/) },
+    inputSchema: { name: z.string().regex(PLUGIN_NAME) },
   }, async ({ name }) => {
     assertToolPermitted({ tool: 'plugin_remove', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
+    assertPluginAdmin(ctx, 'plugin_remove');
     return withPluginLock(() => {
       const p = pluginDir(name);
       if (!fs.existsSync(p)) return { content: [{ type: 'text', text: 'Plugin not found.' }], isError: true };

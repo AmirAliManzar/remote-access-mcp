@@ -1,5 +1,7 @@
 # Remote Access MCP
 
+> 这是简要翻译。完整、最新的安装说明、权限模型、TUI、Shell 与 Tailscale 文档请以 [English README](README.md) 为准。v5.0.0 需要 Node.js 22.12+。
+
 > **让你的 AI 助手真正访问你的电脑。**
 >
 > 将 ChatGPT、Claude、Grok、Qwen Desktop 等支持 MCP 的客户端连接到你的笔记本、台式机、虚拟机或服务器，让 Agent 真正读取文件、修改代码、运行测试、检查日志并完成多步骤任务。
@@ -29,7 +31,7 @@ AI 不再只能告诉你“应该运行什么命令”，而可以在你授权�
 
 ## 跨平台
 
-核心 Gateway 支持 **Linux、macOS、Windows**，Node.js 18+。
+核心 Gateway 支持 **Linux、macOS、Windows**，Node.js 22.12+。
 
 ```bash
 npm install -g remote-access-mcp

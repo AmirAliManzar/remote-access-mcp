@@ -21,7 +21,7 @@ export function registerRouterTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool('capability_batch', {
     description: 'Run multiple independent read-only tool calls in parallel. Maximum 8 calls; mutating tools are rejected.',
     inputSchema: {
-      calls: z.array(z.object({ name: z.string(), arguments: z.record(z.unknown()).optional() })).min(1).max(8),
+      calls: z.array(z.object({ name: z.string(), arguments: z.record(z.string(), z.unknown()).optional() })).min(1).max(8),
     },
   }, async ({ calls }) => {
     if (!ctx.invokeTool) return { content: [{ type: 'text', text: 'Capability batch executor is unavailable.' }], isError: true };

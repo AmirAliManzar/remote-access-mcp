@@ -7,6 +7,8 @@ import { EventEmitter } from 'node:events';
 interface Bucket {
   tokens: number;
   last: number;
+  capacity?: number;
+  refillPerSecond?: number;
 }
 
 export class RateLimiter extends EventEmitter {
@@ -73,6 +75,38 @@ export class RateLimiter extends EventEmitter {
       b.tokens -= 1;
       return true;
     }
+    return false;
+  }
+
+  /**
+   * Enforce an explicit per-minute limit for one key. Unlike allowBurst(),
+   * the configured cap is the actual bucket capacity and refill rate; it is
+   * never added to the global defaults.
+   */
+  allowWithLimit(key: string, requestsPerMinute: number): boolean {
+    this.sweep();
+    const cap = Math.max(1, Math.min(1_000_000, Math.floor(requestsPerMinute)));
+    const refill = cap / 60;
+    const now = Date.now();
+    let b = this.buckets.get(key);
+    if (!b || b.capacity !== cap || b.refillPerSecond !== refill) {
+      // A policy change takes effect immediately with at most one token
+      // available; it must not hand out a fresh full burst when tightened.
+      b = { tokens: b ? Math.min(1, b.tokens) : cap, last: now, capacity: cap, refillPerSecond: refill };
+      this.buckets.set(key, b);
+      return this.take(b, now);
+    }
+    b.tokens = Math.min(cap, b.tokens + ((now - b.last) / 1000) * refill);
+    b.last = now;
+    return this.take(b, now);
+  }
+
+  private take(b: Bucket, now: number): boolean {
+    const cap = b.capacity ?? this.max;
+    const refill = b.refillPerSecond ?? this.refillPerSecond;
+    b.tokens = Math.min(cap, b.tokens + ((now - b.last) / 1000) * refill);
+    b.last = now;
+    if (b.tokens >= 1) { b.tokens -= 1; return true; }
     return false;
   }
 }

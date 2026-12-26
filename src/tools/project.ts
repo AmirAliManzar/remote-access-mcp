@@ -89,8 +89,9 @@ export function registerProjectTools(server: McpServer, ctx: ToolContext): void 
         const { execFile } = await import('node:child_process');
         const { promisify } = await import('node:util');
         const exec = promisify(execFile);
+        const { hardenedGitArgs, gitExecEnv } = await import('./git.js');
         try {
-          const { stdout } = await exec('git', ['status', '--porcelain'], { cwd: root });
+          const { stdout } = await exec('git', hardenedGitArgs(['status', '--porcelain']), { cwd: root, env: gitExecEnv(), windowsHide: true });
           const n = stdout.split('\n').filter(Boolean).length;
           notes.push(`git: ${n} uncommitted change(s)`);
         } catch { notes.push('git: (status failed)'); }
@@ -109,6 +110,8 @@ export function registerProjectTools(server: McpServer, ctx: ToolContext): void 
           if (SKIP.has(e.name)) continue;
           const full = path.join(d, e.name);
           if (e.isDirectory()) { await walk(full, depth + 1); continue; }
+          // Do not follow symlinks out of the allowed project root.
+          if (!e.isFile()) continue;
           if (!/\.(js|ts|py|go|rb|php|rs|java)$/i.test(e.name)) continue;
           files++;
           try {

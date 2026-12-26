@@ -87,16 +87,18 @@ export function registerShellTools(server: McpServer, ctx: ToolContext): void {
     });
 
   server.registerTool('approval_decide', {
-    description: 'Approve or reject a pending shell command approval request.',
+    description: 'Approve or reject a pending shell command approval request. Only admin/deployer tokens may decide; operators can also use `ramcp approvals approve <id>`.',
     inputSchema: { id: z.string(), approved: z.boolean() },
   }, async ({ id, approved }) => {
     assertToolPermitted({ tool: 'approval_decide', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
-    const actorId = AuditLog.fingerprint(ctx.token.token);
     const privileged = ctx.token.role === 'admin' || ctx.token.role === 'deployer';
-    const requesterId = privileged ? undefined : actorId;
-    const a = getApproval(id, requesterId);
-    if (!a) return { content: [{ type: 'text', text: 'Approval not found or not authorized.' }], isError: true };
-    decideApproval(id, requesterId, approved, actorId);
+    if (!privileged) {
+      return { content: [{ type: 'text', text: 'Only tokens with the admin or deployer role can approve commands. Operators can run `ramcp approvals approve <id>` in a terminal.' }], isError: true };
+    }
+    const actorId = AuditLog.fingerprint(ctx.token.token);
+    const a = getApproval(id);
+    if (!a) return { content: [{ type: 'text', text: 'Approval not found.' }], isError: true };
+    decideApproval(id, undefined, approved, actorId);
     return { content: [{ type: 'text', text: `Approval ${id}: ${approved ? 'approved' : 'rejected'}.` }] };
   });
 

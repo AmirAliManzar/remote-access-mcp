@@ -99,8 +99,9 @@ ramcp tunnel --provider auto                            # روش‌های قبل
 ## ۴. اجرای دائمی
 
 ```bash
-# لینوکس با systemd (unit سیستمی است، پس با sudo)
-sudo ramcp service install --tunnel --stable
+# لینوکس با systemd؛ init و policy را اول با کاربر عادی اجرا کنید. sudo همان config کاربر را می‌خواند.
+# env PATH باعث می‌شود sudo نصب npm در مسیر کاربر را پیدا کند.
+sudo env "PATH=$PATH" ramcp service install --tunnel --stable
 
 # مک: launchd برای همین کاربر
 ramcp service install --tunnel --stable
@@ -111,7 +112,7 @@ ramcp service install --tunnel --stable
 
 اول Tailscale را متصل کنید، بعد سرویس gateway را بالا بیاورید. اگر gateway
 قبل از آماده شدن Tailscale شروع به کار کند، روی localhost سالم می‌ماند ولی
-آدرس عمومی نمی‌گیرد؛ پس از اتصال Tailscale دستور `ramcp service restart` را
+آدرس عمومی نمی‌گیرد؛ پس از اتصال Tailscale در لینوکس `sudo env "PATH=$PATH" ramcp service restart` و در macOS/ویندوز `ramcp service restart` را
 اجرا کنید. تلاش مجدد خودکار هنگام بالا آمدن سرویس در نسخه بعدی اضافه می‌شود.
 
 ## ۵. تست واقعی

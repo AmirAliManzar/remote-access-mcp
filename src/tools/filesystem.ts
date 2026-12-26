@@ -92,7 +92,9 @@ export function registerFilesystemTools(server: McpServer, ctx: ToolContext): vo
         return { content: [{ type: 'text', text: `old_text not found in ${file}` }], isError: true };
       }
       await captureChange(ctx, change_set_id, file);
-      const updated = all ? data.split(old_text).join(new_text) : data.replace(old_text, new_text);
+      // A function replacement keeps `$&`, `$'`, `$$` etc. literal; String.replace
+      // otherwise expands those patterns and silently corrupts the edit.
+      const updated = all ? data.split(old_text).join(new_text) : data.replace(old_text, () => new_text);
       await fsp.writeFile(file, updated, 'utf8');
       return { content: [{ type: 'text', text: `Edited ${file}` }] };
     });

@@ -12,7 +12,7 @@ function harness() {
   const source = fs.mkdtempSync(path.join(os.tmpdir(), 'ramcp-plugin-test-'));
   const ctx = {
     cfg: {},
-    token: { scopes: [], allowed_paths: [source], denied_paths: [], shell_enabled: false },
+    token: { role: 'admin', scopes: [], allowed_paths: [source], denied_paths: [], shell_enabled: false },
     readOnly: false,
     persist() {},
     audit() {},

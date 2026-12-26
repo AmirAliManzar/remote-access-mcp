@@ -1,6 +1,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolContext } from '../core/context.js';
 import { integrations, zodFromJsonSchema } from '../core/integrations.js';
+import { assertToolPermitted } from '../core/policy.js';
+import { isLinux } from '../core/platform.js';
 
 function safeName(name: string): string {
     return name.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -14,10 +16,10 @@ function safeName(name: string): string {
  * its Elastic License 2.0 forbids offering the software as a hosted/managed
  * service. It remains an optional local plugin dependency instead.
  */
-export async function registerIntegrationTools(server: McpServer, _ctx: ToolContext): Promise<void> {
+export async function registerIntegrationTools(server: McpServer, ctx: ToolContext): Promise<void> {
     const targets = [
         { name: 'context7' as const, prefix: 'context7' },
-        ...(process.env.RAMCP_ENABLE_CODEBASE_MEMORY !== '0'
+        ...(isLinux() && process.env.RAMCP_ENABLE_CODEBASE_MEMORY !== '0'
             ? [{ name: 'codebase-memory' as const, prefix: 'codebase_memory' }]
             : []),
     ];
@@ -43,6 +45,7 @@ export async function registerIntegrationTools(server: McpServer, _ctx: ToolCont
                     },
                     async (args) => {
                         try {
+                            assertToolPermitted({ tool: exposedName, scopes: ctx.token.scopes, readOnly: ctx.readOnly });
                             const result = await integrations.call(target.name, tool.name, args as Record<string, unknown>);
                             return result as any;
                         } catch (error: any) {

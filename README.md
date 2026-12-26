@@ -1,428 +1,422 @@
 # Remote Access MCP
 
-<p align="center">
-  <strong>Give your AI assistant real access to your computer.</strong><br>
-  Turn ChatGPT, Claude, Grok, Qwen Desktop, and other MCP clients into an agent that can work on your laptop, desktop, VM, or server.
-</p>
+Remote Access MCP is a self-hosted [Model Context Protocol](https://modelcontextprotocol.io) server that connects an AI client to one machine you control. The client gets typed tools for files, commands, Git, services, databases and diagnostics instead of a raw SSH session. You decide which tools and directories each token can use.
 
-<p align="center">
-  <a href="https://www.npmjs.com/package/remote-access-mcp"><img src="https://img.shields.io/npm/v/remote-access-mcp.svg" alt="npm"></a>
-  <a href="https://github.com/AmirAliManzar/remote-access-mcp/actions/workflows/ci.yml"><img src="https://github.com/AmirAliManzar/remote-access-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/AmirAliManzar/remote-access-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow.svg" alt="MIT"></a>
-  <img src="https://img.shields.io/badge/Node.js-18%2B-339933.svg" alt="Node.js 18+">
-</p>
+Install it on a laptop, home server, cloud VM or build box. A gateway serves one machine; it is not a fleet manager.
 
-> **The idea:** Your chatbot already knows how to reason. Remote Access MCP gives that reasoning a controlled pair of hands on a machine you own.
+[![npm](https://img.shields.io/npm/v/remote-access-mcp.svg)](https://www.npmjs.com/package/remote-access-mcp)
+[![CI](https://github.com/AmirAliManzar/remote-access-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/AmirAliManzar/remote-access-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522.12-339933)
 
-## What is Remote Access MCP?
+## A typical session
 
-[Model Context Protocol (MCP)](https://modelcontextprotocol.io/) lets AI applications use external tools and data. **Remote Access MCP is the bridge between an MCP-compatible AI client and a real machine.**
+You have a failing test on a development machine and your MCP client connected to that machine. You ask:
 
-Install it on a laptop, desktop, VM, home server, cloud server, or development box. Connect your AI client, grant it only the directories and capabilities it needs, and let the agent actually do the work.
+> The checkout tests fail after the last change. Reproduce it, find the cause, patch it, and run the checkout and order tests again.
 
-Instead of:
+With a token that can read/write the repository and run commands, the client can list the project, read the failing test, execute it, inspect stderr and the exit code, edit the source, and rerun the tests. Each tool call is checked against the token's policy and written to the audit log. A read-only token, or a token with no allowed paths, cannot perform that workflow.
 
-> "Here is the error. Tell me what command I should run."
+The same gateway works for debugging a server, reading logs, inspecting a database, creating a file or running a build. What the model can do is limited by the token you give it, not by the client.
 
-You can have an agentic workflow:
-
-> "Inspect the project, reproduce the bug, edit the files, run the tests, check the logs, fix the issue, and tell me exactly what changed."
-
-The AI can perform the loop instead of merely describing it.
-
-### From chatbot to agent
+## How it fits together
 
 ```text
-┌──────────────────────┐
-│  ChatGPT / Claude    │
-│  Grok / Qwen / etc.  │
-└──────────┬───────────┘
-           │ MCP / HTTPS
-           ▼
-┌──────────────────────────────┐
-│      Remote Access MCP       │
-│ auth · policy · audit · jobs  │
-└──────────────┬───────────────┘
-               │ controlled tools
-       ┌───────┼────────┬──────────┐
-       ▼       ▼        ▼          ▼
-    Files    Shell    Git      Browser
-       │       │        │          │
-       └───────┴────────┴──────────┘
-                    ▼
-             Your real machine
+MCP client (Claude, ChatGPT, Grok, Qwen, …)
+        │  HTTPS + MCP
+        ▼
+Tunnel or your reverse proxy
+        │
+        ▼
+Remote Access MCP gateway (Node.js, bound to one local port)
+  token auth · path/scope/read-only policy · approvals · audit
+        │
+        ├─ filesystem      ├─ shell / background jobs / schedules
+        ├─ Git / databases ├─ services / logs / packages
+        └─ optional integrations and plugins
+        │
+        ▼
+The machine you installed it on
 ```
 
-## What can the agent actually do?
+The gateway speaks Streamable HTTP (stateful and stateless) and the older SSE transport. With a URL-path token it serves `/<token>/mcp` and `/<token>/sse`; with `Authorization: Bearer <token>` it also serves `/mcp` and `/sse`. The legacy `/mcp` alias stays available when you change `mcp_path`.
 
-Depending on the permissions you grant, an MCP client can:
+## Supported environments
 
-- inspect and understand a codebase
-- create, edit, move, and delete files
-- upload and download binary files
-- run tests, linters, builds, scripts, and development commands
-- inspect processes, disks, network interfaces, logs, and services
-- work with Git repositories
-- query SQLite, MySQL, PostgreSQL, and Redis through controlled adapters
-- inspect HTTP endpoints and browser pages
-- create background jobs and run bounded tasks in parallel
-- schedule recurring work and react to webhooks, file, and health events
-- diagnose infrastructure and common Docker/Kubernetes environments
-- create snapshots and roll back risky filesystem changes
-- use optional Context7, Codebase Memory, and other MCP integrations
+Node.js **22.12 or newer** is required. CI runs on Node 22 and 24 on Linux and Windows, and Node 22 on macOS.
 
-That means the AI can follow a real **observe → plan → change → test → verify** loop.
+| Platform | Gateway and service | Shells |
+|---|---|---|
+| Linux (glibc, Debian/Ubuntu and derivatives) | foreground, systemd unit, optional nginx vhost | bash, zsh, fish, sh, dash, ksh when installed |
+| macOS | foreground, per-user launchd agent | bash, zsh, fish, sh, dash, ksh when installed |
+| Windows 10/11/Server | foreground, per-user Scheduled Task at logon | PowerShell 7 (`pwsh`), Windows PowerShell 5.1 (`powershell`), `cmd.exe` |
 
-## Why this is different
+`shell: "auto"` picks the first available of `bash → zsh → sh → dash → ksh → fish` on Linux/macOS and `pwsh → powershell → cmd` on Windows. Naming a shell explicitly uses that shell or returns an error; it never falls back to another one. See [Shell execution](#shell-execution).
 
-Most AI chat experiences stop at generated text. Coding agents improve that by giving the model a workspace. Remote Access MCP takes the same idea to **the machine itself** while keeping the operator in control.
+## Install
 
-It is designed for:
-
-- 💻 **Laptops & desktops** — let your AI work on your local development environment.
-- 🖥️ **Servers** — inspect services, logs, deployments, files, and infrastructure remotely.
-- 🧪 **Development & CI environments** — build, test, diagnose, and verify instead of guessing.
-- 🏠 **Home labs & self-hosted systems** — connect an AI client without building a custom agent platform.
-- ☁️ **Cloud VMs** — expose a controlled MCP endpoint without handing over an unrestricted SSH account.
-
-### Cross-platform
-
-The core gateway is designed for **Linux (glibc, including Debian/Ubuntu and their derivatives), macOS, and Windows** with Node.js 18+.
-
-- Linux → systemd when you want a persistent service
-- macOS → launchd when you want a persistent service
-- Windows → Scheduled Tasks when you want a persistent service
-- Any platform → foreground mode or supported tunnel/direct connection
-- **Shells** → `run_command`, background jobs and scheduled commands accept an optional `shell` parameter. `auto` prefers `bash → zsh → sh → dash → ksh → fish` on POSIX and `pwsh → powershell → cmd` on Windows. Explicit `bash`, `zsh`, `fish`, `sh`, `dash`, `ksh`, `pwsh`, `powershell` (Windows) and `cmd` (Windows) are supported when installed; an unavailable or unsupported shell is rejected instead of silently substituted.
-- **Unicode and process cleanup** → commands run without shell interpolation, return their real exit code and stderr, and timeouts terminate the whole process tree on Linux/macOS/Windows.
-
-## Quick start
-
-### 1. Install
+### npm
 
 ```bash
 npm install -g remote-access-mcp
+ramcp --version
 ```
 
-Or use the installer for Linux and macOS (it installs Node.js 22 LTS with checksum verification if Node.js 18+ is missing, and falls back to a per-user npm prefix when needed):
+Both `ramcp` and `remote-access-mcp` are installed as commands. Node is downloaded or upgraded by the installers below when needed.
+
+The default npm install includes optional integrations (Context7 and Codebase Memory). If you want a smaller install and do not need them:
+
+```bash
+npm install -g remote-access-mcp --omit=optional
+```
+
+To upgrade later, use `ramcp update` (add `--dry-run` to see the registry version first) or reinstall with npm.
+
+### Linux and macOS installer
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.sh | bash
 ```
 
-On Windows (Windows PowerShell 5.1 or PowerShell 7):
+The script uses an existing Node 22.12+ installation when present. Otherwise it downloads the official Node 22 LTS archive from nodejs.org (or `NODE_MIRROR`), checks it against the published SHA-256 file, and installs Node and `ramcp` under `/usr/local` for root or `~/.local` for a regular user. If the existing global npm prefix is not writable it installs into `~/.local`; no sudo is needed for a user install. On a fresh Node bootstrap it installs the package into the same prefix that owns the Node symlinks, so `~/.local/bin/ramcp` is present in new shells that include `~/.local/bin` on PATH.
+
+Useful environment variables: `RAMCP_PACKAGE_SPEC` (for example a local tarball), `NODE_VERSION_LINE` (default `22`) and `NODE_MIRROR`.
+
+### Windows installer
 
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.ps1 -OutFile install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The Windows installer downloads the official Node.js zip into your user profile when Node.js 18+ is absent, verifies its SHA-256, and does not require administrator rights. It never starts or exposes the gateway by itself.
+Works with Windows PowerShell 5.1 and PowerShell 7. If Node 22+ is missing it downloads the official Windows Node 22 LTS zip into your user profile, verifies SHA-256, installs the package under your user npm prefix, and prints the command to add that prefix to PATH. It asks for no administrator rights. `-Package <path-or-spec>` installs a specific package or tarball; `-NodeLine` changes the LTS line.
 
-### 2. Initialize
+Neither installer initializes, starts or exposes the gateway.
+
+## Quick start
+
+Run these commands on the machine the agent should use.
 
 ```bash
 ramcp init
+ramcp policy allow ~/Projects/my-app
+ramcp policy shell on
+ramcp tunnel --provider cloudflare
 ```
 
-`ramcp` is the CLI and interactive TUI (terminal user interface). Run it with no arguments in an interactive terminal to open the guided interface.
+`ramcp tunnel` stays in the foreground and prints the public URL and connector URL. Keep it running while you use the connector. From another terminal:
 
-### 3. Decide what the AI may access
+```bash
+ramcp url          # complete connector URL, including the token
+ramcp status       # live endpoint, service and policy summary
+ramcp doctor       # config, endpoint, shells, tunnel and audit checks
+```
 
-Start narrow. For example:
+Open your MCP client's custom connector screen and use the URL printed by `ramcp url`. For a client that supports headers, use the base URL and send `Authorization: Bearer <token>`; the token never has to appear in the URL. Clients that auto-select legacy SSE work with `/<token>/sse`.
+
+Before exposing anything to a remote client, read [Tokens and permissions](#tokens-and-permissions). A new token has no filesystem access and shell disabled. If the client connects but cannot see files, that is the first thing to check.
+
+## The terminal UI
+
+Run `ramcp` with no arguments in a terminal at least 88 columns by 30 rows to open the operator UI. It uses the current user's configuration directory, just like the CLI.
+
+- **First run** is a three-step setup: allowed directory → connection type (local, Auto, Tailscale Funnel/Serve, Cloudflare, Pinggy, localhost.run, NPort or Direct HTTP) → start now or open the dashboard. Cancelling before completion writes nothing.
+- **Dashboard** shows whether the gateway process is alive, its PID and live public endpoint, token count, audit state and the configured local address. The public box shows the base endpoint; use `ramcp url` for a connector URL containing the token.
+- **Server** detects systemd units, launchd agents and Windows Scheduled Tasks. It can start/restart/stop the managed service, show status, or start/stop a background gateway when no service is installed. Starting a gateway or tunnel is detached: the operation screen returns to the dashboard when the endpoint is ready and does not block the UI.
+- **Connection** offers the same tunnel providers as the CLI, plus Direct HTTP. If a gateway is already running it asks you to stop it before opening another connection.
+- **Access** lists tokens with paths and shell flags, and can generate one new token. The new secret is displayed on that screen until you press Enter; existing tokens stay masked. For roles, scopes and allowlists use the CLI.
+- **System** runs `ramcp update`, shows local diagnostics and explains where logs live.
+- `q` or Ctrl+C quits. On Linux, service actions that need root show the exact `sudo ramcp …` command to run after quitting; the TUI does not ask for or store a sudo password.
+
+Background gateways started from the TUI append output to `gateway.log` in the configuration directory. A failed start shows the recent log, exit code and a report ID.
+
+## Tokens and permissions
+
+A token can be bound to:
+
+- allowed paths and denied paths (deny wins; paths are resolved through symlinks before checking)
+- tool scopes or all tools
+- shell on/off, an executable allowlist, and `auto` or `approval-required` mode
+- read-only mode, a requests-per-minute limit and an expiry date
+- a role: `auditor`, `developer`, `deployer` or `admin`
+
+The first `init` token is named `default`. It has no paths and no shell. Grant only what you need:
 
 ```bash
 ramcp policy allow ~/Projects/my-app
 ramcp policy shell on
 ```
 
-You can create separate tokens for separate agents or use cases:
+For a dedicated read-only client:
 
 ```bash
-ramcp token add --name developer \
+ramcp token add --name reviewer \
   --paths ~/Projects/my-app \
-  --scopes filesystem,git,shell \
-  --shell
+  --scopes filesystem,git,project \
+  --read-only
 ```
 
-### 4. Connect your AI client
+`reviewer` can inspect files and run read-only Git views, but cannot write files or run local mutating Git verbs. `read_only` also refuses shell, package/service changes, database queries, task mutations and other state-changing tools. `ramcp policy readonly on` is a global kill switch that also ends existing transports; reconnect the client after changing policy.
 
-For a client that accepts a token in the URL:
-
-```text
-https://your-host/<token>/mcp
-```
-
-For clients that support an Authorization header:
-
-```text
-https://your-host/mcp
-Authorization: Bearer <token>
-```
-
-Use:
+For a client that should execute only selected programs:
 
 ```bash
-ramcp url
+ramcp token add --name builder \
+  --paths ~/Projects/my-app \
+  --scopes filesystem,shell,git,jobs,project \
+  --shell \
+  --commands npm,node,git \
+  --rpm 60
 ```
 
-to print the connector URL for the current runtime.
+`--commands` is an executable allowlist checked before every foreground, background or scheduled command. Shell control operators, substitutions and chained commands are rejected when an allowlist is active. Enabling shell is still a significant grant: commands run as the gateway's operating-system user, and the filesystem path sandbox does not confine shell commands. Use a dedicated OS account, a narrow allowlist, or approval mode when that matters.
 
-## Laptop / desktop: no domain required
+### Human approval for commands
 
-For a **stable address that stays the same across restarts**, use Tailscale Funnel:
+```bash
+ramcp token add --name assisted --shell --approval required --paths ~/Projects/my-app
+```
+
+`run_command` then returns an approval ID instead of running the command. Decide it from the operator terminal, outside the AI client:
+
+```bash
+ramcp approvals list
+ramcp approvals approve <id>
+ramcp approvals reject <id>
+```
+
+The approval is consumed once and is bound to the exact command, working directory and shell. A token can only inspect its own approvals. `approval_decide` is restricted to tokens with the `admin` or `deployer` role; a normal or role-scoped requesting token cannot approve itself. Background jobs, parallel jobs and scheduled commands do not run under `approval-required`; use approved `run_command` calls for that token.
+
+Useful scope groups (see `ramcp scopes` for the full, version-specific list): `filesystem`, `shell`, `git`, `jobs`, `schedule`, `automation`, `project`, `planning`, `services`, `packages`, `database`, `sqlite`, `http`, `browser`, `diagnostics`, `infrastructure`, `changes`, `security`, `plugins`, `approvals`, `transfer`.
+
+Other token operations:
+
+```bash
+ramcp token list
+ramcp token show [id-or-name] --full
+ramcp token rotate [id-or-name]
+ramcp token revoke <id-or-name>       # an explicit selector is required
+```
+
+Names, roles, numeric rate limits, approval modes, scopes and expiry dates are validated before a token is saved. Rotating or revoking takes effect on the next request; active stateful sessions also close when configuration changes.
+
+## Shell execution
+
+`run_command`, `run_background`, `run_parallel` and `schedule_command` accept an optional `shell`:
+
+`auto` (default), `bash`, `zsh`, `fish`, `sh`, `dash`, `ksh`, `pwsh`, `powershell`, `cmd`.
+
+The selected runtime returns the real exit code, stdout and stderr. Output is UTF-8. PowerShell uses UTF-16LE encoded commands and sets UTF-8 output; `cmd.exe` runs a temporary UTF-8 batch file with code page 65001, which avoids command-line length limits and Unicode loss. POSIX invocations start their own process group and timeouts/cancellation terminate the entire group. Windows uses `taskkill /T /F` to terminate the process tree. Approval records include the requested shell.
+
+Explicit platform mismatches fail with a clear error. For example `cmd` or `powershell` on Linux is rejected, and so is `fish` on a machine where fish is not installed. `ramcp doctor` reports the default shell and all detected runtimes; `system_info` returns the same via MCP.
+
+## Background jobs, schedules and automations
+
+- **Jobs:** `run_background` and `run_parallel` return job IDs; `job_status`, `job_output`, `job_list` and `job_cancel` are scoped to the owning token. The worker pool is bounded, output is capped, jobs persist metadata, can retry bounded attempts, and have per-job timeouts. Cancellation is recorded before signalling, so SIGKILL escalation and Windows `taskkill` results do not get retried as ordinary failures. Job output is not truncated by the generic context compactor.
+- **Schedules:** `schedule_command` stores one-shot or recurring tasks owned by the token that created them. Only the owner can list or cancel them. Each run re-checks live policy: owner still exists, not read-only, shell enabled, scopes still allow scheduling, the command still matches the allowlist and approval mode is not `approval-required`. Runs of the action are recorded in the audit log as `scheduled_execution`. Legacy tasks with no owner record are not executed; recreate them if you rely on them.
+- **Automations:** interval, tool, webhook, file and health triggers can run allowed tools. Rules are token-isolated. `automation_trigger` evaluates the rule's conditions and runs the actions for manual triggers of any rule type. Control-plane and approval tools cannot be automation actions. Actions execute through the normal policy/audit handlers.
+- **Recovery:** autonomous recovery is off by default (`RAMCP_AUTONOMOUS=1` enables only what the autonomy gate allows). The minimum risk of an action is derived from the tool: shell, delete, service, package removal, database/SQL and plugin actions are treated as critical; other mutations are at least high. A rule cannot understate its action as low. High and critical autonomy still require their separate opt-in environment variables as documented in [SECURITY.md](SECURITY.md).
+- **Webhooks:** `ramcp webhook add --url ... --events tool.error,tool.success` configures outbound notifications. `*` selects both. The CLI no longer prints meaningless per-process delivery counters; test the endpoint from your own monitoring.
+
+## Stable URL with Tailscale
+
+If you want the same HTTPS hostname across restarts, Tailscale Funnel is the built-in option:
 
 ```bash
 ramcp tunnel --stable
+# equivalent to: ramcp tunnel --provider tailscale
 ```
 
-This prints `https://<machine>.<tailnet>.ts.net/<token>/mcp`. The name belongs to your Tailscale tailnet and survives reconnects; a managed mapping is removed on clean exit and the same name is reused on the next run. It requires Tailscale on the machine, enabled HTTPS certificates and Funnel permission for the node. See [Stable HTTPS URL with Tailscale](docs/stable-url-tailscale.md) — including privacy-preserving `tailscale-serve`, service setup, security behavior, and Iran/unstable-network caveats.
+This prints `https://<machine>.<tailnet>.ts.net/<token>/mcp`. `--provider tailscale-serve` serves the same node name privately to devices in your tailnet. `--tailscale-port` selects 443 (default), 8443 or 10000 for Funnel as supported by Tailscale. The gateway never runs `tailscale funnel reset`. It refuses to take over a conflicting mapping, reuses an existing matching mapping read-only, cleans up a mapping it created on shutdown, records a marker to adopt after a crash, and rolls back a failed new mapping. If an established stable tunnel becomes unhealthy it reconciles the mapping and keeps the URL instead of switching to a random provider.
 
-For a quick ephemeral endpoint without a Tailscale account:
+Prerequisites on the machine: Tailscale installed and logged in, MagicDNS and HTTPS certificates enabled for the tailnet, and Funnel enabled for the node when using public Funnel. The service installer forwards these flags:
 
 ```bash
-ramcp tunnel
+sudo env "PATH=$PATH" ramcp service install --tunnel --stable --tailscale-port 443
 ```
 
-Auto mode uses the supported free tunnel providers (Cloudflare Quick Tunnel, Pinggy, localhost.run, NPort) and remembers the last successful provider. Their free hostnames can change whenever a tunnel is recreated; they are not equivalent to `--stable`.
+The Tailscale CLI is detected on Linux/macOS (including the app bundle) and Windows. For details, provider trade-offs and live verification steps see [Stable HTTPS URL with Tailscale](docs/stable-url-tailscale.md) ([فارسی](docs/stable-url-tailscale.fa.md)).
 
-You can also use direct HTTP when appropriate:
+**Availability caveat:** a stable name is not a guarantee that the path to it is reachable. Tailscale depends on its control plane and relays; networks that block them, or an outage at the provider, can make the endpoint unavailable while the name stays the same. Quick tunnels (Cloudflare Quick Tunnel, Pinggy, localhost.run, NPort) are easier to reach in some restricted networks but their free hostnames change when recreated. `ramcp tunnel` in auto mode chooses an available quick provider and remembers the last successful choice. Direct HTTP requires an inbound port and firewall rule. Named Cloudflare Tunnel on your own domain is a roadmap item, not implemented here.
+
+If the gateway starts before networking/Tailscale is ready, the local gateway still listens but the tunnel may not be established; check `ramcp status`, then restart the service/process. Automatic retry on startup is on the roadmap.
+
+## Run in the background
+
+Without a service manager, start a detached gateway from the TUI, or run in the foreground under your own supervisor:
 
 ```bash
-ramcp tunnel --direct
+ramcp start                       # local gateway only
+ramcp start --tunnel --provider cloudflare
+ramcp stop                        # stops a foreground/detached gateway, not a managed service
 ```
 
-Direct mode chooses a high dynamic port rather than common service ports and performs availability/health checks before presenting the endpoint.
+`--port`, `--host`, `--direct`, `--direct-port`, `--read-only` and `--debug` are available on `start`. `ramcp tunnel --direct` uses a high dynamic port and checks local/edge health before reporting the endpoint. Runtime endpoints are written to `runtime.json`; `status`, `url` and `doctor` prefer the live bound host/port over the configured defaults.
 
-Stable URL ≠ guaranteed uptime. If your machine cannot reach Tailscale or the Internet is down, requests fail until connectivity returns; the address does not change. Free tunnel providers may assign a new hostname after a tunnel is recreated.
+### systemd (Linux)
 
-## Server deployment
-
-For a Linux server with a domain:
+Set up the configuration as the user who will operate it, then install the unit with sudo:
 
 ```bash
 ramcp init
 ramcp policy allow /srv/myapp
 ramcp policy shell on
-ramcp service install --domain mcp.example.com
-ramcp doctor
+sudo env "PATH=$PATH" ramcp service install --domain mcp.example.com
 ramcp url
 ```
 
-The service setup is intended to keep the gateway local and put your chosen HTTPS edge/reverse proxy in front of it.
-For an automatic stable URL instead, run `sudo ramcp service install --tunnel --stable` (Linux) or `ramcp service install --tunnel --stable` on macOS/Windows.
-
-## Agentic workflows
-
-Remote Access MCP is not just a collection of shell wrappers. The toolset is designed so an AI agent can complete multi-step work.
-
-### Example: fix a failing project
-
-```text
-User:
-  "The tests are failing. Find the cause, fix it, run the relevant tests,
-   and verify that the fix didn't break anything else."
-
-Agent:
-  1. Inspect project structure
-  2. Read relevant files
-  3. Run the failing test
-  4. Inspect output/logs
-  5. Edit the code
-  6. Run focused tests
-  7. Run broader verification
-  8. Report files changed + results
-```
-
-### Example: investigate a server
-
-```text
-"Why is this server slow? Check CPU, RAM, disk, processes, network,
-logs and services. Identify the bottleneck and propose or perform the
-lowest-risk fix, then verify the result."
-```
-
-### Example: build something
-
-```text
-"Create the project in /srv/demo, install its dependencies, implement
-the feature, run the tests and leave me a working build."
-```
-
-The important difference is that the model gets **tools + state + feedback**, so it can iterate against the real environment.
-
-## Safety model
-
-Remote Access MCP is deliberately permission-oriented. Installing it does **not** mean giving an AI unrestricted root access.
-
-### Per-token permissions
-
-Tokens can have:
-
-- allowed paths
-- explicit denied paths
-- tool scopes
-- roles: `auditor`, `developer`, `deployer`, `admin`
-- shell permission
-- command allowlists
-- read-only mode
-- request-rate limits
-- expiration
-
-Example read-only token:
+The installer reads the invoking sudo user's configuration and sets the unit's `HOME` to that user, so the service and your normal CLI commands use the same config. If your user npm bin is not in sudo's `secure_path`, `sudo env "PATH=$PATH" ramcp ...` is required. A deliberately root-owned setup (`sudo ramcp init`) is also supported and then all admin commands run as root. `--domain` writes an nginx vhost and is Linux/systemd only.
 
 ```bash
-ramcp token add \
-  --name auditor \
-  --paths /srv/myapp \
-  --scopes filesystem,git \
-  --read-only
+sudo env "PATH=$PATH" ramcp service start
+sudo env "PATH=$PATH" ramcp service restart
+sudo env "PATH=$PATH" ramcp service stop
+ramcp service status
+sudo journalctl -u remote-access-mcp -f
+sudo env "PATH=$PATH" ramcp service uninstall
 ```
 
-### Defense in depth
+The nginx vhost terminates nothing itself; use TLS at your reverse proxy/CDN or add certificates. For a self-contained HTTPS endpoint instead use `--tunnel --stable`.
 
-The project includes protections such as:
-
-- path resolution that handles `..` and symlinks before policy checks
-- deny rules that win over allow rules
-- timing-safe token verification
-- secret redaction in operational output
-- SSRF protections for private/loopback/cloud metadata ranges
-- Git command/argument validation
-- SQLite single-statement restrictions and blocked `ATTACH`
-- protected service/process controls
-- bounded command output and timeouts
-- persistent audit logging with hash-chain verification
-- filesystem snapshots and rollback support
-- optional plugin isolation with fail-closed behavior
-- autonomous recovery disabled by default
-
-**Security is not a promise that an AI can never make a mistake. The goal is to make its capabilities explicit, bounded, observable, and revocable.**
-
-See [SECURITY.md](SECURITY.md) for the security model and reporting guidance.
-
-## Background jobs & parallel work
-
-Long-running work does not have to block the request that started it.
-
-The gateway provides bounded worker execution for:
-
-- background commands
-- parallel operations
-- retries with limits
-- cancellation
-- timeouts
-- captured output
-- persistent job metadata
-- per-token ownership
-
-This is useful when an agent needs to build/test several components, wait for a long-running task, or perform independent checks concurrently.
-
-## Automation & events
-
-Automation rules can be triggered by intervals and supported tool, webhook, file, and health events. Actions still pass through the normal token policy, scopes, read-only controls, and audit layer.
-
-This lets you build workflows such as:
-
-```text
-webhook → inspect deployment → run health checks → collect logs → notify
-```
-
-or:
-
-```text
-health event → bounded recovery action → verify → record incident
-```
-
-Autonomous recovery is disabled by default and requires explicit operator configuration.
-
-## Plugins & integrations
-
-Optional integrations can extend the gateway without making them mandatory for the core runtime.
-
-Supported/available integrations include:
-
-- **Context7** for library/documentation context
-- **Codebase Memory** for repository-aware code context
-- **Context Mode** as an optional local integration
-- local plugins with validation, fingerprints, namespaced tools, and isolation controls
-
-Each Remote Access MCP instance can keep its Codebase Memory runtime/data/cache identity isolated from other applications on the same machine.
-
-## CLI & TUI
-
-The command line remains script-friendly while the interactive terminal UI provides a guided operator experience.
+### launchd (macOS)
 
 ```bash
-ramcp                 # interactive TUI in a real terminal
-ramcp doctor          # diagnose the environment
-ramcp status          # runtime/service summary
-ramcp service status  # service state
-ramcp service logs -f # follow logs
-ramcp tunnel          # public connection
-ramcp url             # current connector URL
-ramcp token list      # token fingerprints
-ramcp audit --verify  # verify audit hash chain
+ramcp service install
+ramcp service start
+ramcp service restart
+ramcp service stop
+ramcp service logs -f
+ramcp service uninstall
 ```
 
-The TUI is an operator interface, not a general server-control center. It focuses on configuring, starting, connecting, securing, diagnosing, and operating Remote Access MCP itself.
+The agent is per-user, runs at load, and writes `gateway.log` in the configuration directory. `service logs -f` follows appends and handles truncation/rotation. No sudo is required.
 
-## Core capabilities
+### Scheduled Task (Windows)
 
-Remote Access MCP includes a broad operational toolkit covering:
+```powershell
+ramcp service install
+ramcp service status
+ramcp service restart
+ramcp service stop
+ramcp service uninstall
+```
 
-| Area | Examples |
+The task runs at logon as the current user with limited privileges. It passes the same tunnel/provider/Tailscale arguments as the Unix installers. Current limitation: the Windows task does not redirect stdout/stderr to `gateway.log`, so `ramcp service logs` reports no log file there; run in the foreground or use the TUI's background start if you need captured output. `--domain` is not supported on Windows.
+
+## Configuration, backup and audit
+
+Configuration lives in the per-user data directory:
+
+| Platform | Directory |
 |---|---|
-| Filesystem | list, read, write, edit, delete, search, upload/download |
-| Shell | controlled commands, process listing, process termination |
-| System | system info, disk usage, network interfaces |
-| HTTP | requests, port checks, web fetching with SSRF guards |
-| Git | validated repository operations |
-| Databases | SQLite, MySQL, PostgreSQL, Redis |
-| Logs | files and journal/service logs |
-| Services | status and controlled actions |
-| Packages | inspect/install/remove with protected system packages |
-| Planning | task plans, snapshots, rollback |
-| Scheduling | persistent bounded scheduled tasks |
-| Automation | event-driven rules and webhooks |
-| Browser | optional browser open/extract/screenshot capabilities |
-| Infrastructure | Docker/Kubernetes/Cloudflare diagnostics where the local CLI is available |
-| Security | secret scanning, local port scanning, audit verification |
+| Linux | `$XDG_CONFIG_HOME/remote-access-mcp` or `~/.config/remote-access-mcp` |
+| macOS | `~/Library/Application Support/remote-access-mcp` |
+| Windows | `%APPDATA%\remote-access-mcp` |
 
-The exact built-in tool surface can evolve between releases; use the installed version's `doctor`, documentation, and MCP tool list as the source of truth.
+`config.json` stores tokens and policy and is created with mode 0600 on POSIX. `ramcp config show` prints it, including secrets. `ramcp config export [--out FILE]` writes a full backup with mode 0600; the default is `~/ramcp-export.json`, not a file in the current repository. `ramcp config import FILE` validates structure, token fields, scopes, roles, webhooks and limits before replacing the configuration, and keeps a timestamped `.bak-*` copy. `--merge` preserves local host/port/public host and unions tokens and webhooks. Imported audit paths are stored as given, so review them if you move a backup between machines.
 
-## Requirements
+Audit entries live in `audit.jsonl` by default and form a hash chain:
 
-- Node.js **18+** for the core gateway
-- Linux, macOS, or Windows
-- An MCP-compatible client for agent interaction
-- Optional system utilities depending on the capabilities you want to use
+```bash
+ramcp audit --limit 50
+ramcp audit --tool run_command --since 2026-12-01T00:00:00Z --json
+ramcp audit chain                  # exit 0 intact, exit 2 tampered or audit disabled
+```
 
-No Python runtime and no Docker runtime are required for the core gateway.
+Arguments are redacted recursively by sensitive key before logging, including nested headers and automation/task action arguments. Long values are shortened. Invalid `--since`/`--limit` values are rejected rather than silently ignored. If audit is disabled, `audit chain` exits non-zero and `audit --json` returns `[]`.
 
-## Open source
+Read-only commands (`status`, `url`, `doctor`, `scopes`, `audit`, `token list`, `schedule list`, `approvals list` and the TUI dashboard) do not initialize a missing configuration. If the package is not initialized they tell you to run `ramcp init`.
 
-Remote Access MCP is MIT licensed and intended to be useful as infrastructure for developers, self-hosters, AI-agent builders, and automation projects.
+## Built-in tools
+
+Version 5 registers **121 built-in tools** in these groups. The installed `ramcp scopes` output is the authoritative list for your version; `doctor` checks the environment rather than listing tools.
+
+| Group | What it covers |
+|---|---|
+| Filesystem, transfer | list/read/write/edit/delete/search, file info, binary-safe upload/download with SHA-256; edit replacements are literal (`$` sequences are not expanded) |
+| Shell, jobs | command execution with shell selection, process list/kill, background and parallel jobs |
+| Git, project | repository inspection and local workflow; project analysis, health, impact, profiles |
+| Databases | SQLite schema/query, MySQL/PostgreSQL/Redis CLI adapters, schema discovery |
+| Services, packages, processes, logs | status/action with protected units, package inventory/install/remove, logs/journal, system diagnostics |
+| Network | `http_request`, `web_fetch`, `port_check` with SSRF validation, local port scan and network info |
+| Planning, changes | plans, snapshot/rollback, change sets, task plans with autonomy levels, agent profiles |
+| Scheduling, automation, recovery | owned cron-like commands, event rules, webhooks, self-healing rules and incidents |
+| Security, operations | secret scan, exposed-port review, environment masking, nginx inspection, health monitoring |
+| Infrastructure, browser | Docker/Kubernetes/Cloudflare status via local CLIs where available; browser open/extract/screenshot requires optional Playwright on the host |
+| Context, intelligence | context stats/cache/diff/budget, Git/GitHub/Sentry views through available credentials |
+| Plugins, integrations, resources, prompts | sandboxed local plugins, optional Context7 and Codebase Memory proxies, MCP resources and prompt templates |
+
+Some tools depend on software or credentials on the host and fail with a clear message when absent. Database tools invoke installed `mysql`, `psql` or `redis-cli`. `database_query` expects the named credential environment variable to contain a password (for Redis, `REDISCLI_AUTH`; for psql/mysql, `PGPASSWORD`/`MYSQL_PWD` are supplied to the child). PostgreSQL queries use `psql -c`, Redis commands are split into argv without a shell. The `browser_*` tools need `playwright`/`playwright-core` installed by you; they are not a core dependency.
+
+### Git tool scope
+
+The `git` tool is intentionally narrower than running `git` in a shell. Without `shell_enabled` it exposes read-only inspection verbs such as status, log, diff, show, grep, blame, branch/tag listing and rev-parse. Local write verbs (add, commit, checkout, stash, merge, cherry-pick, restore and similar) require `--shell`, because hooks, smudge/clean filters and merge drivers in a repository can execute code. Rebasing, bisect-run, config writes, cloning, worktrees, archives, applies, external diff/textconv and other commands that write arbitrary files or launch external programs are rejected by this tool; use `run_command` where the shell policy allows them. Git invocations disable hooks/fsmonitor/signing/pagers, ignore inherited `GIT_*` variables and pass hardened options. Read-only tokens can inspect Git but cannot mutate.
+
+## Security notes
+
+The short version: **tokens are capabilities**. Treat a token with shell access like a shell account, and treat plugin installation like installing software on the host.
+
+- Filesystem tools are restricted by per-token allowed/denied paths. Resolution uses `lstat`/real paths and follows dangling symlinks to their targets before deciding, so a symlinked file cannot be used to write outside an allowed directory. Shell commands are not sandboxed to those directories once shell is enabled.
+- Outbound HTTP checks the hostname and every DNS answer, pins the socket to the validated public address, revalidates every redirect, refuses HTTPS-to-HTTP downgrades, strips credentials on cross-origin redirects and bounds response size. IPv4 and IPv6 literal forms, including bracketed and IPv4-mapped addresses, are parsed rather than matched textually. Loopback, private, link-local, metadata, carrier-grade NAT, documentation and reserved ranges are refused. The optional browser validates navigation/subresource URLs; its optional Chromium process resolves names itself, so do not treat browser mode as a network sandbox.
+- Plugins are out-of-process and sandboxed on Linux; installation/removal requires an `admin` role token and manifest/integrity validation. Plugin names are strictly single path segments. On macOS/Windows plugin execution stays disabled unless the host explicitly sets the unsandboxed opt-in. Only install plugins you trust.
+- Git arguments are validated against a small verb/option allowlist as described above. `sqlite_query` prepares exactly one statement (never `exec`), rejects `ATTACH`, `DETACH`, `load_extension`, `VACUUM INTO` and multiple statements, and reports real change counts. SQLite, database, shell and file changes still require a non-read-only token.
+- Path policy and read-only decisions are re-evaluated against live config; changing configuration closes existing stateful transports so clients reinitialize with the new policy. Scheduled runs re-check the owner token every time. Automation actions go through the same policy/audit wrapper.
+- Service actions refuse protection patterns for ssh/sshd, the gateway itself, systemd/dbus/network core services and equivalent Windows services, including `.service` names. Package names cannot start with an option-like `-`.
+- Secrets in audit arguments are redacted at any depth. `environment_inspect` masks sensitive key names and credentials embedded in URL userinfo/query parameters. Configuration and backup files containing live tokens are mode 0600 on POSIX.
+- Plugin and optional integration tools still require the corresponding scope when token scopes are non-empty. Empty scopes mean all tools, which is why the default token should still be narrowed before remote use.
+
+`ramcp doctor` verifies the local gateway, shells, service state, tunnel readiness and audit chain. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). This project is a permission boundary for a cooperating AI client, not a defense against an attacker who already has your OS account or a malicious client you gave shell access.
+
+## CLI reference
+
+| Command | Purpose |
+|---|---|
+| `ramcp` | Interactive TUI (real TTY required) |
+| `ramcp init [--paths a,b]` | Create config and first token; add paths if already initialized |
+| `ramcp start [--tunnel] [--provider P] [--direct] [--port N] [--host H] [--read-only]` | Run the gateway in the foreground |
+| `ramcp stop` | Stop a foreground/detached gateway after checking it is not managed by a service |
+| `ramcp tunnel [--stable\|--provider P] [--tailscale-port N] [--direct]` | Start gateway plus a quick, stable or direct connection |
+| `ramcp url [token]` | Print the connector URL using the live endpoint or configured public host |
+| `ramcp status` | Config, service, live listener, tunnel and direct endpoint summary |
+| `ramcp doctor` | Check config, gateway health, service, shells, cloudflared, Tailscale and audit chain |
+| `ramcp policy [allow\|deny\|shell\|scopes\|readonly] …` | Manage per-token paths/scopes/shell and the global read-only switch |
+| `ramcp token list\|add\|show\|rotate\|revoke …` | Manage tokens; `revoke` needs an explicit ID/name |
+| `ramcp approvals list\|approve ID\|reject ID` | Decide approval-required shell commands from the operator terminal |
+| `ramcp schedule list [--json]` | Read persisted scheduled tasks; corrupt stores fail loudly |
+| `ramcp audit [filters] \| audit chain` | Query or verify the audit log |
+| `ramcp webhook add\|list\|on\|off\|remove …` | Manage tool.success/tool.error notifications |
+| `ramcp service install\|start\|stop\|restart\|status\|logs [-f]\|uninstall` | Manage systemd, launchd or Scheduled Task integration |
+| `ramcp config show\|export\|import …` | Inspect, back up, or validated import configuration |
+| `ramcp update [--dry-run] [--force]` | Update from npm; compares versions, times out registry lookup and reports restart failures honestly |
+| `ramcp scopes` / `ramcp version` / `ramcp --help` | List tool groups / print version / usage |
+
+`update` does not require root on Linux; npm's own permissions decide. If the installed service needs root to restart, the package update is kept and the CLI tells you to run `sudo ramcp service restart`.
+
+## Development
 
 ```bash
 git clone https://github.com/AmirAliManzar/remote-access-mcp.git
 cd remote-access-mcp
-npm install
+npm ci
+npm run build       # CLI and boot tests run dist/, so build first
 npm test
-npm run build
+npm run lint
+npm pack --dry-run  # prepack builds dist/ automatically
 ```
 
-Contributions, bug reports, security reports, ideas, and real-world agent workflows are welcome.
+The test suite is hermetic (temporary HOME, no real service or token access). Shell tests execute real bash, zsh, fish, sh, dash, ksh, PowerShell 7/5.1 and cmd.exe where available, plus a fake Tailscale CLI state machine for mapping ownership, conflicts, cleanup and rollback. `.github/workflows/cross-platform.yml` runs the suite on Linux, macOS and Windows with those real shells and installer smoke tests. Tailscale integration is tested against the state machine and local HTTP servers; a real tailnet login is an operator acceptance step documented in the guide.
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for repository conventions. Security changes should include a regression test; packaging changes should be checked with a clean build and `npm pack --dry-run`.
 
 ## Documentation
 
-- [Persian README](README.fa.md)
-- [Stable HTTPS URL with Tailscale](docs/stable-url-tailscale.md) · [نسخه فارسی](docs/stable-url-tailscale.fa.md)
-- [Roadmap](ROADMAP.md)
-- [Roadmap](ROADMAP.md)
-- [Security](SECURITY.md)
+- [Security model and reporting](SECURITY.md)
+- [Stable HTTPS URL with Tailscale](docs/stable-url-tailscale.md) · [راهنمای فارسی](docs/stable-url-tailscale.fa.md)
 - [Changelog](CHANGELOG.md)
+- [Roadmap and known limitations](ROADMAP.md)
 - [Contributing](CONTRIBUTING.md)
+- [Persian README](README.fa.md)
+- Short translations: [简体中文](README.zh-CN.md) · [Türkçe](README.tr.md) · [Русский](README.ru.md) · [العربية](README.ar.md). These summaries may lag the English README; it is the canonical documentation.
 
 ## License
 

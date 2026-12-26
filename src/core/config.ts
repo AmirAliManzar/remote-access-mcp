@@ -149,9 +149,41 @@ export function loadConfig(): RamcpConfig {
   return raw as RamcpConfig;
 }
 
+/**
+ * Read an existing config without creating, migrating or rewriting anything.
+ * Used by status/doctor/url and other read-only commands and the TUI's
+ * first-run check so inspecting the installation has no side effects.
+ */
+export function tryLoadConfig(): RamcpConfig | null {
+  let raw: any;
+  try {
+    if (fs.existsSync(CONFIG_FILE)) raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    else if (fs.existsSync(LEGACY_FILE)) raw = JSON.parse(fs.readFileSync(LEGACY_FILE, 'utf8'));
+    else return null;
+  } catch (e: any) {
+    throw new Error(`Cannot read config ${CONFIG_FILE}: ${e?.message || e}`);
+  }
+  let migrated = false;
+  if (!Array.isArray(raw.tokens)) { raw = migrateV1(raw); migrated = true; }
+  if (!Array.isArray(raw.webhooks)) raw.webhooks = [];
+  if (!raw.audit || typeof raw.audit !== 'object') raw.audit = { enabled: true, db_path: defaultAuditPath() };
+  if (typeof raw.audit.db_path === 'string' && raw.audit.db_path.endsWith('.db')) raw.audit.db_path = raw.audit.db_path.replace(/\.db$/, '.jsonl');
+  if (!migrated) {
+    if (typeof raw.mcp_path === 'string' && raw.mcp_path !== '/mcp') {
+      const aliases = new Set(raw.mcp_path_aliases || []);
+      aliases.add('/mcp');
+      raw.mcp_path_aliases = [...aliases].filter(a => a !== raw.mcp_path);
+    }
+  }
+  return raw as RamcpConfig;
+}
+
 export function saveConfig(cfg: RamcpConfig): void {
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${CONFIG_FILE}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, CONFIG_FILE);
+  try { fs.chmodSync(CONFIG_FILE, 0o600); } catch { /* Windows ACLs / unsupported FS */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -192,6 +224,17 @@ function applyEnv(cfg: RamcpConfig): RamcpConfig {
 
 /** Load + apply env overrides. The canonical entry point. */
 export function loadLiveConfig(): RamcpConfig {
+  const envToken = process.env.RAMCP_TOKEN || process.env.DANA_AUTH_TOKEN;
+  if (envToken && !fs.existsSync(CONFIG_FILE) && !fs.existsSync(LEGACY_FILE)) {
+    // Env-only deployments never leave an implicit config file behind.
+    return applyEnv({
+      host: '127.0.0.1', port: 8765, public_host: '', mcp_path: '/mcp', log_level: 'info',
+      audit: { enabled: true, db_path: defaultAuditPath() }, read_only: false,
+      tokens: [newTokenRecord({ name: 'default', token: envToken })], webhooks: [],
+    });
+  }
+  // Kept for embedded callers/tests that construct gateway state directly.
+  // The CLI server entry checks initialization explicitly before reaching here.
   return applyEnv(loadConfig());
 }
 

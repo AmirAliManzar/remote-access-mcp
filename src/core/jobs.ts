@@ -95,7 +95,15 @@ export class JobManager {
     const j = this.jobs.get(id); if (!j || j.tokenId !== tokenId) return false;
     if (j.status === 'queued') { j.status = 'cancelled'; j.finished = new Date().toISOString(); this.queue = this.queue.filter(x => x !== id); this.markDirty(id); this.persist(); return true; }
     const child = (j as any).__child as ReturnType<typeof spawn> | undefined;
-    if (child && j.status === 'running') terminateShellProcess(child); else return false;
+    if (child && j.status === 'running') {
+      // Record intent before signalling: SIGTERM→SIGKILL escalation and Windows
+      // taskkill can report a non-zero exit code or no signal. Cancellation
+      // must win over retry/error classification.
+      (j as any).__cancelRequested = true;
+      terminateShellProcess(child);
+      return true;
+    }
+    return false;
     return true;
   }
   shutdown(): void { for (const j of this.jobs.values()) { const child = (j as any).__child; if (child) terminateShellProcess(child); } }
@@ -151,7 +159,8 @@ export class JobManager {
       child.on('close', (code, signal) => {
         invocation.cleanup();
         clearTimeout(timer); delete (j as any).__child; j.exitCode = code; j.signal = signal;
-        if ((j as any).__timedOut) { delete (j as any).__timedOut; j.status = 'timed_out'; j.error = `Job timed out after ${j.timeoutMs}ms`; }
+        if ((j as any).__cancelRequested) { delete (j as any).__cancelRequested; delete (j as any).__timedOut; j.status = 'cancelled'; j.error = 'Cancelled by operator'; }
+        else if ((j as any).__timedOut) { delete (j as any).__timedOut; j.status = 'timed_out'; j.error = `Job timed out after ${j.timeoutMs}ms`; }
         else if (signal === 'SIGTERM' && !code) j.status = 'cancelled';
         else if (code === 0) j.status = 'succeeded';
         else if (j.attempts < j.maxAttempts) { j.status = 'queued'; this.queue.push(j.id); }
@@ -177,7 +186,7 @@ export class JobManager {
     const changed: JobRecord[] = [];
     for (const id of this.dirty) {
       const j = this.jobs.get(id);
-      if (j) { const c = { ...j }; delete (c as any).__child; delete (c as any).__timedOut; changed.push(c); }
+      if (j) { const c = { ...j }; delete (c as any).__child; delete (c as any).__timedOut; delete (c as any).__cancelRequested; changed.push(c); }
     }
     this.dirty.clear();
     try { saveMerged(changed); }

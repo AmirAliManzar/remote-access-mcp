@@ -53,9 +53,9 @@ The token holder is **trusted** (that's you). The threats are:
 3. **path sandbox** — only if the tool passes a `target`:
 
 ```
-resolveReal(path)               # realpathSync; for missing paths, the deepest
-                                # existing ancestor is resolved and the
-                                # remainder re-attached → symlink escapes collapse
+resolveReal(path)               # lstat walks from the target upward; a dangling
+                                # symlink's readlink target is resolved recursively,
+                                # then missing components are re-attached
   → in denied_paths?  → refuse  # deny always wins, even inside an allowed root
   → in allowed_paths? → allow
   → else              → refuse  # empty allow-list denies everything
@@ -73,14 +73,14 @@ mutate the calling token's record, never another token's.
 |---|---|---|
 | Shell opt-in | run_command, kill_process, schedule | refuse unless token `shell_enabled` |
 | Protected pids | kill_process | gateway pid, ppid, PID 1 |
-| SSRF wall | http_request, web_fetch, port_check | 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16 (cloud metadata), 0/8, ::1, fc00::/7, fe80::/10, IPv4-mapped v6, metadata hostnames |
-| Git arg whitelist | git | ~45 known verbs; `--upload-pack`/`--exec=` refused; no `;&|`${}`<>` in args |
-| SQL single-statement | sqlite_query | one statement; ATTACH/DETACH refused (escape the sandbox via another db file) |
+| SSRF wall | http_request, web_fetch, port_check, optional browser | hostname and all DNS answers validated; socket pinned to public address; every redirect revalidated; HTTPS downgrade and cross-origin credentials refused; bracketed IPv6, IPv4-mapped/NAT64, reserved/private/link-local/CGNAT/documentation ranges refused; bounded decompressed body |
+| Git safe subset | git | read verbs allowed without shell; local write verbs require shell and non-read-only; bisect-run/rebase/config/clone/worktree/archive/apply/external diff/textconv/output-path options rejected; hardened config env, no hooks/fsmonitor/pager/signing |
+| SQL single-statement | sqlite_query | `prepare()` only (never `exec`); second statements rejected including after PRAGMA; ATTACH/DETACH/load_extension/VACUUM INTO refused; requires non-read-only token |
 | Unit-name regex | service_*, journal | `[A-Za-z0-9@._-]+` only |
 | Protected units | service_action | ssh/sshd/systemd/networkd/dbus/gateway itself/major Windows services |
 | Protected packages | package_remove | nodejs/npm/nginx/openssh/systemd/remote-access-mcp |
 | Secret masking | secret_scan | matches reported as file:line + type only — never the secret |
-| Secret redaction | environment_inspect | pass/secret/token/key/auth/credential vars → `[MASKED]` |
+| Secret redaction | environment_inspect | sensitive names masked; URL userinfo and credential query parameters masked |
 | Schedule floor | schedule_command | ≥60s recurrence; one-shot allowed |
 
 ## Layer 5 — Accounting
@@ -89,8 +89,9 @@ mutate the calling token's record, never another token's.
   **fingerprint** (sha256-16, never the secret), tool, redacted args,
   ok/is_error, duration. Each line's `hash = sha256(prev_hash + fields)` →
   deleting or editing any line breaks every hash after it.
-  `ramcp audit chain` walks it; exit code 2 on tamper. Args are redacted
-  (`pass|secret|token|key|auth` keys → `[REDACTED]`, values capped at 300ch).
+  `ramcp audit chain` walks it; exit code 2 on tamper or when audit is disabled.
+  Args are redacted recursively by sensitive key at any depth (nested headers,
+  actions[].args, etc.), values capped at 300ch; arrays/objects/depth bounded.
 - **Webhooks** mirror tool.error/tool.success out to URLs you own —
   fire-and-forget, 5s timeout, identical events deduped within 10s.
 
@@ -132,4 +133,14 @@ private, per-command batch file path via argv without `shell:true`, and the
 directory is removed after the child closes. Timeout/cancel terminates the
 process tree so orphaned children cannot keep pipes or work alive.
 
-Plugins are a trusted in-process extension mechanism. Entrypoints cannot escape their plugin directory, but JavaScript executed by an installed trusted plugin has the gateway process privileges; plugin installation is therefore an administrative trust boundary, not a sandbox.
+Plugins are out-of-process children (ADR-018), not trusted in-process code. Installation/removal require an admin-role token, scopes and non-read-only mode; names must be one safe path segment and symlinks are rejected before any deletion/copy. Linux uses Node filesystem permissions and network namespace isolation where available; macOS/Windows execution fails closed unless `RAMCP_PLUGIN_UNSANDBOXED=1` is set explicitly. Manifest permission `process` permits a child process and therefore weakens the Node sandbox even on Linux; treat plugin installation as installing software.
+
+## v5.0.0 hardening notes
+
+- Git tool access is a safe repository-inspection subset unless shell is enabled; the former general verb list allowed `bisect run`, arbitrary config writes and `--output`/external driver escapes. Use `run_command` under explicit policy for those operations.
+- Outbound HTTP uses a shared `core/network-guard.ts` client rather than `fetch(..., redirect:'follow')`. DNS is resolved and validated before connect and the socket goes to that pinned IP with original Host/SNI preserved. Tests cover IPv6 bracket forms, DNS-to-loopback, redirect-to-private and cross-origin authorization stripping.
+- Approval-required mode rejects background/parallel/scheduled execution. `approval_decide` requires admin/deployer role; operator approvals via CLI are single-use records bound to command+cwd+shell.
+- Policy changes end active stateful and legacy sessions. Live config is re-read before automation and scheduled actions. `--read-only` is applied directly to gateway state and preserved across reloads. Runtime tunnel persistence reloads fresh config instead of overwriting token changes with a startup snapshot.
+- Read-only classification includes database queries, task mutation/resume/approval, plans, plugins, automation and recovery. Task autonomy uses the central mutating-tool set plus verify/rollback tools; resume resets stale running/failed actions and re-applies supervised approval.
+- Recovery risk is derived from the action tool with a documented minimum; a caller-declared low risk cannot authorize shell or other critical actions automatically. Optional integration proxies enforce token scopes/read-only; MCP resources pass through their scope gate. Rate limits use an exact per-minute bucket rather than adding the cap to a global default.
+- `download_file` and `job_output` bypass generic context truncation so structured base64 JSON and large job output stay intact. Binary upload/download still obey their own 32 MiB and transport limits.

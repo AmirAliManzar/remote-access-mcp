@@ -17,7 +17,7 @@ import { registerAllTools } from '../tools/index.js';
 import { notifyWebhooks } from '../core/webhooks.js';
 import { dispatchAutomationEvent } from '../core/automation-engine.js';
 import { attemptRecoveryForFailure } from '../core/recovery-engine.js';
-import { decideAutonomy } from '../core/autonomy.js';
+import { decideAutonomy, effectiveRecoveryRisk } from '../core/autonomy.js';
 import { startScheduler } from '../tools/schedule.js';
 import { SessionStore } from './sessions.js';
 import { LegacySseStore } from './legacy-sse.js';
@@ -50,6 +50,11 @@ export function createGatewayState(): GatewayState {
       if (watcher.changed()) {
         state.cfg = loadLiveConfig();
         if (cfg.audit.enabled && !state.audit) state.audit = new AuditLog(state.cfg.audit.db_path);
+        // Existing transports captured the previous tool policy when built.
+        // End stateful sessions so narrowed scopes/read-only/revoked tokens
+        // take effect immediately; compliant clients re-initialize on 404.
+        state.sessions.closeAll();
+        state.legacySse.closeAll();
       }
     },
   };
@@ -120,9 +125,9 @@ export function buildApp(state?: GatewayState): { app: express.Express; cfg: Ram
   function rateLimited(t: TokenRecord): boolean {
     const cap = t.max_requests_per_minute;
     if (!cap) return false;
-    // per-minute budget: refill cap/60 per second, burst cap
+    // Exact per-minute budget: bucket capacity = cap, refill = cap/60 per second.
     const key = AuditLog.fingerprint(t.token);
-    return !gw.limiter.allowBurst(key, Math.floor(cap / 4));
+    return !gw.limiter.allowWithLimit(key, cap);
   }
 
   // ---- health ----------------------------------------------------------------
@@ -240,7 +245,10 @@ export function buildApp(state?: GatewayState): { app: express.Express; cfg: Ram
           result = { content: [{ type: 'text', text: e?.message || 'tool error' }], isError: true };
         }
         if (!isError) contextEngine.remember(name, args || {}, result);
-        result = contextEngine.compactResult(result);
+        // Binary/file transfers and job output are semantic payloads. Running
+        // the context compressor on them truncates base64 inside JSON, making
+        // the result unparseable; leave these to their own size limits.
+        if (!['download_file', 'job_output'].includes(name)) result = contextEngine.compactResult(result);
         ctx.audit(name, args || {}, !isError, isError, Date.now() - started);
         if (isError && ctx.automationDepth === 0 && process.env.RAMCP_AUTONOMOUS === '1') {
           void attemptRecoveryForFailure(AuditLog.fingerprint(token.token), name, async (recoveryTool, recoveryArgs) => {
@@ -248,7 +256,7 @@ export function buildApp(state?: GatewayState): { app: express.Express; cfg: Ram
             const previousDepth = ctx.automationDepth || 0;
             ctx.automationDepth = previousDepth + 1;
             try { return await ctx.invokeTool(recoveryTool, recoveryArgs); } finally { ctx.automationDepth = previousDepth; }
-          }, rule => decideAutonomy('autonomous', rule.risk, { enabled: true, allowAutonomousHighRisk: process.env.RAMCP_AUTONOMOUS_HIGH_RISK === '1', allowAutonomousCritical: process.env.RAMCP_AUTONOMOUS_CRITICAL === '1' }) === 'allow').catch(() => {});
+          }, rule => decideAutonomy('autonomous', effectiveRecoveryRisk(rule.action.tool, rule.risk), { enabled: true, allowAutonomousHighRisk: process.env.RAMCP_AUTONOMOUS_HIGH_RISK === '1', allowAutonomousCritical: process.env.RAMCP_AUTONOMOUS_CRITICAL === '1' }) === 'allow').catch(() => {});
         }
         // Webhook notifications ride along with audit — fire-and-forget,
         // never part of the request path.

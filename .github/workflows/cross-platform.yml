@@ -18,13 +18,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [20, 22]
-        # Node 20 is covered on Linux and Windows. Keep macOS on Node 22 to
+        node: [22, 24]
+        # Node 24 is covered on Linux and Windows. Keep macOS on Node 22 to
         # avoid depending on scarce macOS runner capacity for a duplicate
         # Node-version signal (the mac host matrix is the slowest queue).
         exclude:
           - os: macos-latest
-            node: 20
+            node: 24
     defaults:
       run:
         shell: bash

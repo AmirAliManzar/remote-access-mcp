@@ -1,5 +1,7 @@
 # Remote Access MCP
 
+> Bu kısa bir çeviridir. Güncel kurulum, izin modeli, TUI, shell ve Tailscale ayrıntıları için [English README](README.md) esas alınır. v5.0.0 Node.js 22.12+ gerektirir.
+
 > **Yapay zekâ asistanınıza bilgisayarınıza gerçek erişim verin.**
 >
 > ChatGPT, Claude, Grok, Qwen Desktop ve diğer MCP uyumlu istemcileri dizüstü bilgisayarınıza, masaüstünüze, VM'inize veya sunucunuza bağlayın. Agent; dosya okuyabilir, kod değiştirebilir, test çalıştırabilir, log inceleyebilir ve çok adımlı işleri tamamlayabilir.
@@ -28,7 +30,7 @@ Token izinlerine bağlı olarak Agent:
 
 ## Platformlar
 
-Çekirdek Gateway **Linux, macOS ve Windows** üzerinde Node.js 18+ ile çalışır.
+Çekirdek Gateway **Linux, macOS ve Windows** üzerinde Node.js 22.12+ ile çalışır.
 
 ```bash
 npm install -g remote-access-mcp

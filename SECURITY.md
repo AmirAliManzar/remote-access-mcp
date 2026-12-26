@@ -34,6 +34,8 @@ Security reports are especially valuable for:
 
 The `main` branch and the latest published release are the primary supported versions. Older releases may not receive security fixes.
 
+Version 5.0.0 and later require Node.js 22.12+ and include the hardening changes listed in the [changelog](CHANGELOG.md) and [security model](docs/ai/security-model.md): admin-only plugin lifecycle, approval-required enforcement, live policy revalidation for sessions/schedules, dangling-symlink resolution, pinned-DNS SSRF client, safe Git subset and recursive audit redaction. Reports against older versions are still welcome, but fixes may only land on the current major.
+
 ## Security model
 
 See [`docs/ai/security-model.md`](docs/ai/security-model.md) for the detailed threat model, authentication, policy enforcement, SSRF protections, audit chain, and protected operations.

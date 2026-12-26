@@ -2,6 +2,8 @@
 
 Thanks for contributing to Remote Access MCP.
 
+Development and runtime require Node.js **22.12 or newer** (CI covers Node 22/24). Run `npm run build` before `npm test` on a clean checkout because CLI and boot tests execute `dist/`.
+
 ## Before opening a pull request
 
 ```bash

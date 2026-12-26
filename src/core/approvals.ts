@@ -85,6 +85,14 @@ export function getApproval(id: string, tokenId?: string): Approval | undefined 
   return approval && (!tokenId || approval.tokenId === tokenId) ? { ...approval } : undefined;
 }
 
+/** Operator-facing list (CLI), oldest pending first. */
+export function listApprovals(status?: Approval['status']): Approval[] {
+  return load()
+    .filter((a) => !status || a.status === status)
+    .sort((a, b) => a.created.localeCompare(b.created))
+    .map((a) => ({ ...a }));
+}
+
 export function decideApproval(id: string, tokenId: string | undefined, approved: boolean, decidedBy = tokenId): Approval | undefined {
   return withStoreLock(() => {
     const rows = load();

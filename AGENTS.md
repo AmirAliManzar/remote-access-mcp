@@ -8,7 +8,7 @@ Windsurf, etc.) working in this repository. Read it fully before touching code.
 | File | What it covers |
 |---|---|
 | [`docs/ai/architecture.md`](docs/ai/architecture.md) | Module map, request lifecycle, data flow |
-| [`docs/ai/tools-and-cli.md`](docs/ai/tools-and-cli.md) | Every built-in tool (45) and CLI command, with schemas and policy gates |
+| [`docs/ai/tools-and-cli.md`](docs/ai/tools-and-cli.md) | Built-in tool surface (121 tools in v5), CLI commands, policy gates and schemas |
 | [`docs/ai/security-model.md`](docs/ai/security-model.md) | Auth, policy engine, guards, audit chain — read before security-adjacent changes |
 | [`docs/ai/transport-compatibility.md`](docs/ai/transport-compatibility.md) | The three MCP dialects we serve and why (hard-won lessons) |
 | [`docs/ai/decisions.md`](docs/ai/decisions.md) | Architecture Decision Records, including the fleet removal |
@@ -59,17 +59,21 @@ the machine: fs, shell, systemd, journalctl, apt/npm, git, sqlite …
 3. **Tests must be hermetic** — build gateway state explicitly; never read the
    host's real config. A test suite that leaks production config will fail
    whenever the service is running (ADR-006).
-4. **Run `npm test` before any publish.** CI runs Node 18/20/22; the exact test count may change as regression coverage grows.
+4. **Run `npm test` before any publish.** Node >=22.12 is required. CI runs Node 22/24 on Linux and Windows and Node 22 on macOS with real shells; the exact test count changes as regression coverage grows.
 5. **Schema parameters must never be conditionally omitted** — the SDK
    silently drops client args that aren't in the schema, which once turned a
    "remote" command into a local execution (ADR-008).
 6. Commits: conventional, small, one concern each. This repo's history is
    read as documentation (see `docs/ai/decisions.md`).
-7. **Never trust `auto` to pick an explicit shell.** `run_command` and the
+7. **Shells, Git and plugins are security boundaries.** Never trust `auto` to pick an explicit shell. `run_command` and the
    job/scheduler paths share `core/shell.ts`. Keep `shell` present in every
    schema (ADR-008), report the real exit code, and kill the whole process
    tree on timeout. PowerShell/cmd correctness must be verified on Windows;
-   fake-CLI tests do not count as live Tailscale verification.
+   fake-CLI tests do not count as live Tailscale verification. Git tool verbs are
+   deliberately narrower than the `git` CLI (read inspection without shell, local
+   write verbs only with shell enabled, no bisect-run/config/clone/rebase etc.).
+   Plugin install/remove requires an admin-role token and plugin names are
+   strictly validated before deletion.
 
 ## Commands
 

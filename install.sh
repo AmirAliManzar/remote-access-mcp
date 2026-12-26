@@ -6,7 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/AmirAliManzar/remote-access-mcp/main/install.sh | bash
 #
 # What it does:
-#   1. Uses an existing Node.js >= 18 + npm when available.
+#   1. Uses an existing Node.js >= 22.12 + npm when available.
 #   2. Otherwise downloads the official Node.js 22 LTS build for this OS/CPU
 #      from nodejs.org (or $NODE_MIRROR), verifies its SHA-256 checksum, and
 #      installs it under /usr/local (root) or ~/.local (regular user).
@@ -77,7 +77,7 @@ case "$os:$arch" in
   linux:armv7l) node_arch='armv7l' ;;
   darwin:arm64) node_arch='arm64' ;;
   darwin:x86_64) node_arch='x64' ;;
-  *) die "Unsupported CPU architecture: $arch on $uname_s. Install Node.js >= 18 manually and rerun." ;;
+  *) die "Unsupported CPU architecture: $arch on $uname_s. Install Node.js >= 22 manually and rerun." ;;
 esac
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -101,7 +101,7 @@ download() {
   elif command -v wget >/dev/null 2>&1; then
     wget -q -O "$dest" "$url"
   else
-    die "curl or wget is required to download Node.js. Install curl (or Node.js >= 18) and rerun."
+    die "curl or wget is required to download Node.js. Install curl (or Node.js >= 22) and rerun."
   fi
 }
 
@@ -109,7 +109,8 @@ node_ok() {
   command -v node >/dev/null 2>&1 || return 1
   command -v npm >/dev/null 2>&1 || return 1
   major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || printf '0')"
-  [ "$major" -ge 18 ]
+  minor="$(node -p 'process.versions.node.split(".")[1]' 2>/dev/null || printf '0')"
+  [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 12 ]; }
 }
 
 need_node_install=0
@@ -117,7 +118,7 @@ if node_ok; then
   say "Node.js $(node --version) and npm are available — OK"
 else
   need_node_install=1
-  warn "Node.js >= 18 with npm was not found; installing the official Node.js LTS build."
+  warn "Node.js >= 22.12 with npm was not found; installing the official Node.js LTS build."
 fi
 
 if [ "$need_node_install" -eq 1 ]; then
@@ -129,7 +130,7 @@ if [ "$need_node_install" -eq 1 ]; then
   mirror="${NODE_MIRROR:-https://nodejs.org/dist}"
   mirror="${mirror%/}"
   sums_file="$log_dir/SHASUMS256.txt"
-  download "$mirror/latest-v${node_line}.x/SHASUMS256.txt" "$sums_file" || die "Could not fetch Node.js checksums from $mirror. Check connectivity or install Node.js >= 18 manually."
+  download "$mirror/latest-v${node_line}.x/SHASUMS256.txt" "$sums_file" || die "Could not fetch Node.js checksums from $mirror. Check connectivity or install Node.js >= 22.12 manually."
   suffix="${os}-${node_arch}.tar.gz"
   archive="$(awk -v suffix="$suffix" '{ name=$2; if (length(name) > length(suffix) && substr(name, length(name)-length(suffix)+1) == suffix) { print name; exit } }' "$sums_file")"
   expected="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$sums_file")"
@@ -163,7 +164,15 @@ fi
 
 package_spec="${RAMCP_PACKAGE_SPEC:-remote-access-mcp}"
 npm_prefix="$(npm prefix -g 2>/dev/null || true)"
-if [ -n "$npm_prefix" ] && [ -w "$npm_prefix" ]; then
+if [ "$need_node_install" -eq 1 ]; then
+  # The bootstrapped Node lives in a versioned directory that is not on the
+  # user's future PATH. Install the package into the prefix that owns the
+  # advertised user_bin, so ~/.local/bin/ramcp (or /usr/local/bin/ramcp)
+  # exists in new shells, not only inside the versioned Node directory.
+  install_prefix="${user_bin%/bin}"
+  say "Installing $package_spec globally with npm (prefix: $install_prefix)..."
+  npm install -g "$package_spec" --prefix "$install_prefix" --no-audit --no-fund --silent
+elif [ -n "$npm_prefix" ] && [ -w "$npm_prefix" ]; then
   install_prefix="$npm_prefix"
   say "Installing $package_spec globally with npm (prefix: $install_prefix)..."
   npm install -g "$package_spec" --no-audit --no-fund --silent

@@ -4,7 +4,7 @@ import type { ToolContext } from '../core/context.js';
 import { assertToolPermitted } from '../core/policy.js';
 import { AuditLog } from '../core/audit.js';
 import { analyzeSecurity } from '../core/security-analysis.js';
-import { decideAutonomy } from '../core/autonomy.js';
+import { decideAutonomy, effectiveRecoveryRisk } from '../core/autonomy.js';
 import { createRecoveryRule, listRecoveryRules, deleteRecoveryRule, listIncidents, claimRecovery, markIncident, resetRecoveryAttempts, type RecoveryRule } from '../core/recovery-engine.js';
 
 const forbidden = new Set(['task_approve','approval_decide','plugin_install','plugin_remove','automation_create','automation_enable','automation_delete','automation_trigger','recovery_rule_create','recovery_rule_delete','recovery_trigger']);
@@ -20,11 +20,13 @@ export function registerAutonomousTools(server: McpServer, ctx: ToolContext): vo
     assertToolPermitted({ tool: 'autonomy_check', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
     return { content: [{ type: 'text', text: JSON.stringify({ decision: decideAutonomy(autonomy, risk, policy(ctx)), autonomous_enabled: process.env.RAMCP_AUTONOMOUS === '1' }) }] };
   });
-  server.registerTool('recovery_rule_create', { description: 'Create a bounded token-isolated self-healing rule for one known failure type.', inputSchema: { name: z.string().min(1).max(100), failure_type: z.string().min(1).max(100), risk: z.enum(['low','medium','high','critical']).default('medium'), action: z.object({ tool: z.string().min(1).max(100), args: z.record(z.unknown()).default({}) }), max_attempts: z.number().int().min(1).max(5).default(3), cooldown_seconds: z.number().int().min(30).max(86400).default(300) } }, async ({ name, failure_type, risk, action, max_attempts, cooldown_seconds }) => {
+  server.registerTool('recovery_rule_create', { description: 'Create a bounded token-isolated self-healing rule for one known failure type.', inputSchema: { name: z.string().min(1).max(100), failure_type: z.string().min(1).max(100), risk: z.enum(['low','medium','high','critical']).default('medium'), action: z.object({ tool: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).default({}) }), max_attempts: z.number().int().min(1).max(5).default(3), cooldown_seconds: z.number().int().min(30).max(86400).default(300) } }, async ({ name, failure_type, risk, action, max_attempts, cooldown_seconds }) => {
     assertToolPermitted({ tool: 'recovery_rule_create', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
     if (forbidden.has(action.tool)) return { content: [{ type: 'text', text: 'Forbidden recovery action.' }], isError: true };
     if (JSON.stringify(action.args).length > 64 * 1024) return { content: [{ type: 'text', text: 'Recovery action args exceed 64 KiB.' }], isError: true };
     try { assertToolPermitted({ tool: action.tool, scopes: ctx.token.scopes, readOnly: ctx.readOnly }); } catch (e: any) { return { content: [{ type: 'text', text: e.message }], isError: true }; }
+    const effectiveRisk = effectiveRecoveryRisk(action.tool, risk);
+    if (effectiveRisk !== risk) return { content: [{ type: 'text', text: `Recovery risk is understated for ${action.tool}: minimum is ${effectiveRisk}.` }], isError: true };
     const r = createRecoveryRule({ tokenFingerprint: fp(ctx), name, failureType: failure_type, risk, action, enabled: true, maxAttempts: max_attempts, cooldownSeconds: cooldown_seconds });
     return { content: [{ type: 'text', text: JSON.stringify({ id: r.id, name: r.name, failure_type: r.failureType }) }] };
   });
@@ -33,7 +35,7 @@ export function registerAutonomousTools(server: McpServer, ctx: ToolContext): vo
     return { content: [{ type: 'text', text: JSON.stringify(listRecoveryRules(fp(ctx)).map(({ tokenFingerprint: _x, ...r }) => r)) }] };
   });
   server.registerTool('recovery_rule_delete', { description: 'Delete an owned recovery rule.', inputSchema: { id: z.string().uuid() } }, async ({ id }) => {
-    assertToolPermitted({ tool: 'recovery_rule_delete', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
+    assertToolPermitted({ tool: 'recovery_reset', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
     return deleteRecoveryRule(fp(ctx), id) ? { content: [{ type: 'text', text: `Deleted ${id}` }] } : { content: [{ type: 'text', text: 'Recovery rule not found.' }], isError: true };
   });
   server.registerTool('recovery_incidents', { description: 'List token-isolated self-healing incidents.', inputSchema: {} }, async () => {
@@ -45,7 +47,7 @@ export function registerAutonomousTools(server: McpServer, ctx: ToolContext): vo
     if (ctx.readOnly) return { content: [{ type: 'text', text: 'Read-only mode blocks recovery execution.' }], isError: true };
     const r = listRecoveryRules(fp(ctx)).find(x => x.id === id);
     if (!r) return { content: [{ type: 'text', text: 'Recovery rule not found.' }], isError: true };
-    const decision = decideAutonomy('autonomous', r.risk, policy(ctx));
+    const decision = decideAutonomy('autonomous', effectiveRecoveryRisk(r.action.tool, r.risk), policy(ctx));
     if (decision !== 'allow') return { content: [{ type: 'text', text: `Recovery denied: ${decision}. Enable autonomous operations explicitly or use supervised approval outside this trigger.` }], isError: true };
     const claimed = claimRecovery(fp(ctx), id);
     if (!claimed) return { content: [{ type: 'text', text: 'Recovery is rate-limited, exhausted, disabled, or already claimed.' }], isError: true };

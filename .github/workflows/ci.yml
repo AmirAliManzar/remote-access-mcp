@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node: [18, 20, 22]
+        node: [22, 24]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,6 +19,8 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=moderate
       - run: npm test
       # Smoke test: build output must actually boot as a gateway
       - name: smoke — gateway boots and authorizes

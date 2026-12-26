@@ -96,6 +96,9 @@ export function registerPlanningTools(server: McpServer, ctx: ToolContext): void
       assertToolPermitted({ tool: 'task_status', scopes: ctx.token.scopes, readOnly: ctx.readOnly });
       const task = taskEngine.get(id);
       if (task) return { content: [{ type: 'text', text: JSON.stringify(taskSummary(task)) }] };
+      if (done_steps && ctx.readOnly) {
+        return { content: [{ type: 'text', text: 'Read-only mode: updating plan steps is not allowed.' }], isError: true };
+      }
       const plans = loadStore<TaskPlan>('plans');
       const plan = plans.find(p => p.id === id);
       if (!plan) return { content: [{ type: 'text', text: `Plan ${id} not found.` }], isError: true };

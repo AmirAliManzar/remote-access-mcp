@@ -8,16 +8,24 @@ import type { ToolContext } from '../core/context.js';
 // multiple-statement smuggling (better-sqlite3's exec() would run them all).
 const SQL_VERBS = /^(select|with|insert|update|delete|create|drop|alter|pragma|vacuum|analyze|begin|commit|rollback|explain|replace|index|reindex)\b/i;
 
-function validateSql(sql: string): string | null {
+export function validateSql(sql: string): string | null {
   const trimmed = sql.trim();
   if (!trimmed) return 'empty SQL';
-  if (/;/.test(trimmed.slice(0, -1)) && !/pragma/i.test(trimmed)) return 'multiple statements not allowed';
   const verbMatch = trimmed.match(/^[a-z]+/i);
   if (!verbMatch) return 'cannot parse SQL verb';
   // WITH is legal CTE prefix; select/insert/etc. checked directly
   if (!SQL_VERBS.test(verbMatch[0])) return `SQL verb "${verbMatch[0]}" not allowed`;
-  // Attach/detach can pivot the DB file outside the policy sandbox
-  if (/\battach\b|\bdetach\b/i.test(trimmed)) return 'attach/detach not allowed';
+  // Strip comments and string literals before keyword checks. better-sqlite3's
+  // prepare() independently rejects multiple statements (including a trailing
+  // DROP after PRAGMA), but lexical checks here prevent sandbox pivots.
+  const bare = trimmed
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/'(?:''|[^'])*'/g, "''")
+    .replace(/"(?:""|[^"])*"/g, '""');
+  // Attach/detach and VACUUM INTO can access or create files outside db_path.
+  if (/\b(attach|detach|load_extension)\b/i.test(bare)) return 'attach/detach/load_extension not allowed';
+  if (/\bvacuum\s+into\b/i.test(bare)) return 'VACUUM INTO is not allowed because its output path bypasses path policy';
   return null;
 }
 
@@ -48,13 +56,14 @@ export function registerSqliteTools(server: McpServer, ctx: ToolContext): void {
         const { default: Database } = await import('better-sqlite3');
         const db = new (Database as any)(db_path, { fileMustExist: true });
         try {
-          const trimmed = sql.trim().toLowerCase();
-          const readOnlyVerb = trimmed.startsWith('select') || trimmed.startsWith('with') || trimmed.startsWith('pragma') || trimmed.startsWith('explain');
-          if (readOnlyVerb) {
-            const rows = db.prepare(sql).all();
+          // prepare() rejects a second statement, including after PRAGMAs;
+          // never use db.exec(), which would execute every statement in the string.
+          const statement = db.prepare(sql);
+          if (statement.reader) {
+            const rows = statement.all();
             return { content: [{ type: 'text', text: JSON.stringify(rows, null, 2).slice(0, 60_000) || '[]' }] };
           }
-          const info = db.exec(sql);
+          const info = statement.run();
           return { content: [{ type: 'text', text: `OK — changes: ${info.changes}` }] };
         } finally {
           db.close();

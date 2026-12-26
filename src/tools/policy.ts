@@ -11,7 +11,16 @@ import type { ToolContext } from '../core/context.js';
  * tokens' policies — that stays a CLI-only operation (root).
  */
 export function registerPolicyTools(server: McpServer, ctx: ToolContext): void {
-  const persist = () => saveConfig(ctx.cfg);
+  const persist = () => {
+    // Role tokens receive effective defaults on a copy in app.ts. Persist path
+    // changes back to the canonical token record so they survive reconnects.
+    const live = ctx.cfg.tokens.find((t) => t.id === ctx.token.id);
+    if (live && live !== ctx.token) {
+      live.allowed_paths = [...ctx.token.allowed_paths];
+      live.denied_paths = [...ctx.token.denied_paths];
+    }
+    saveConfig(ctx.cfg);
+  };
 
   // ---- list_allowed_paths ----------------------------------------------------------
   server.registerTool('list_allowed_paths',

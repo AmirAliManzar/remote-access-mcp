@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { Stats } from 'node:fs';
 import path from 'node:path';
 import { normalizePathForCompare } from './platform.js';
 
@@ -27,8 +28,6 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   intelligence: ['git_intelligence', 'github_repo', 'github_issues', 'github_pull_request', 'sentry_projects', 'sentry_issues', 'sentry_issue'],
   security: ['secret_scan', 'port_scan_local', 'security_analysis', 'autonomy_check', 'recovery_rule_create', 'recovery_rule_list', 'recovery_rule_delete', 'recovery_incidents', 'recovery_trigger', 'recovery_reset'],
   planning: ['create_task_plan', 'task_status', 'task_list', 'task_approve', 'task_reject', 'task_resume', 'task', 'agent_profiles', 'workspace_snapshot', 'rollback_changes'],
-  formatting: ['format_python', 'lint_python'],
-  documents: ['create_document'],
   ops: ['environment_inspect', 'nginx_inspect'],
   jobs: ['run_background', 'job_status', 'job_output', 'job_list', 'job_cancel', 'run_parallel'],
   transfer: ['upload_file', 'download_file'],
@@ -49,14 +48,15 @@ export const TOOL_SCOPES: Record<string, string[]> = {
 
 /** Tools that mutate state — refused under read_only. */
 export const MUTATING_TOOLS = new Set([
-  'write_file', 'edit_file', 'delete_path', 'run_command', 'kill_process',
-  'git', 'sqlite_query', 'allow_path', 'deny_path',
+  'write_file', 'edit_file', 'delete_path', 'run_command', 'kill_process', 'git',
+  'sqlite_query', 'allow_path', 'deny_path', 'database_query',
   'package_install', 'package_remove', 'service_action',
   'schedule_command', 'cancel_scheduled_task', 'workspace_snapshot', 'rollback_changes',
   'automation_create', 'automation_enable', 'automation_delete', 'automation_trigger', 'recovery_rule_create', 'recovery_rule_delete', 'recovery_trigger', 'recovery_reset',
   'run_background', 'job_cancel', 'run_parallel', 'upload_file',
-  'package_install', 'package_remove', 'service_action', 'change_set_begin', 'change_set_add', 'change_set_commit', 'change_set_rollback',
+  'change_set_begin', 'change_set_add', 'change_set_commit', 'change_set_rollback',
   'health_watch', 'health_stop', 'plugin_install', 'plugin_remove', 'context_snapshot', 'context_clear', 'approval_decide', 'project_profile_set', 'task_approve', 'task_reject', 'task_resume', 'docker_action', 'browser_screenshot',
+  'task', 'create_task_plan',
 ]);
 
 /** Thrown by tools when a target path is outside the policy sandbox. */
@@ -85,20 +85,45 @@ export class ScopeError extends Error {
  */
 export function resolveReal(p: string): string {
   const abs = path.resolve(p);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    let dir = abs;
-    const parts: string[] = [];
-    // path.dirname('C:\\') === 'C:\\' and dirname('/') === '/' — both terminate.
-    while (!fs.existsSync(dir)) {
-      const parent = path.dirname(dir);
-      if (parent === dir) break; // reached a root that does not exist
-      parts.unshift(path.basename(dir));
-      dir = parent;
+  return resolveRealInner(abs, 0);
+}
+
+const MAX_SYMLINK_DEPTH = 40;
+
+function resolveRealInner(abs: string, depth: number): string {
+  if (depth > MAX_SYMLINK_DEPTH) throw new PolicyError(abs);
+  let current = abs;
+  const remainder: string[] = [];
+  while (true) {
+    let stat: Stats | null = null;
+    try {
+      // lstat also sees dangling symlinks. existsSync() does not, which
+      // previously let `<allowed>/link -> /outside/new-file` pass as if it
+      // were an ordinary missing file inside the allowed directory.
+      stat = fs.lstatSync(current);
+    } catch (e: any) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') {
+        // Permission errors or platform quirks: resolve as far as possible.
+        try { return path.join(fs.realpathSync(current), ...remainder); }
+        catch { return abs; }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return path.join(current, ...remainder);
+      remainder.unshift(path.basename(current));
+      current = parent;
+      continue;
+    }
+    if (stat.isSymbolicLink()) {
+      let target: string;
+      try { target = fs.readlinkSync(current); }
+      catch { return abs; }
+      const resolvedTarget = path.resolve(path.dirname(current), target);
+      const next = remainder.length ? path.join(resolvedTarget, ...remainder) : resolvedTarget;
+      return resolveRealInner(next, depth + 1);
     }
     try {
-      return path.join(fs.realpathSync(dir), ...parts);
+      const real = fs.realpathSync(current);
+      return remainder.length ? path.join(real, ...remainder) : real;
     } catch {
       return abs;
     }
@@ -137,6 +162,7 @@ export function shellAllowed(policy: PolicyConfig): boolean {
 /** Map a tool name to its scope group (null = uncategorized). */
 export function scopeOf(tool: string): string | null {
   if (tool.startsWith('plugin_')) return 'plugins';
+  if (tool.startsWith('context7_') || tool.startsWith('codebase_memory_')) return 'integrations';
   for (const [group, tools] of Object.entries(TOOL_SCOPES)) {
     if (tools.includes(tool)) return group;
   }
@@ -206,7 +232,11 @@ export function assertToolPermitted(
       throw new ScopeError(tool, `outside token scopes (${scopes.join(', ')})`);
     }
   }
-  if (readOnly && (MUTATING_TOOLS.has(tool) || tool.startsWith('plugin_'))) {
+  // The Git tool is classified as potentially mutating for autonomy/router
+  // consumers, but its handler performs the read/write verb check itself so
+  // read-only tokens can still run status/log/diff. Mutating verbs return
+  // isError there before spawning git.
+  if (readOnly && ((MUTATING_TOOLS.has(tool) && tool !== 'git') || tool.startsWith('plugin_'))) {
     throw new ScopeError(tool, 'read-only mode is active');
   }
   if (target !== undefined && policy) {

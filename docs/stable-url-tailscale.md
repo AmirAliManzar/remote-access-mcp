@@ -114,8 +114,9 @@ privileges.
 ## 4. Keep it running automatically
 
 ```bash
-# Linux with systemd (run as root because the unit is system-wide)
-sudo ramcp service install --tunnel --stable
+# Linux with systemd. Run init/policy as your normal user first; sudo reads that
+# user's config. env PATH lets sudo find a per-user npm installation.
+sudo env "PATH=$PATH" ramcp service install --tunnel --stable
 
 # macOS: per-user launchd agent (logged-in user session)
 ramcp service install --tunnel --stable
@@ -127,7 +128,7 @@ ramcp service install --tunnel --stable
 Start Tailscale before the gateway service. If the gateway was started while
 Tailscale was still logging in or offline, it stays healthy on localhost but
 does not have a public URL; restart the gateway service after Tailscale is
-connected (`ramcp service restart`). A future release can add automatic
+connected (`sudo env "PATH=$PATH" ramcp service restart` on Linux, `ramcp service restart` on macOS/Windows). A future release can add automatic
 startup retry for tunnels.
 
 `tailscale-serve` can be installed persistently the same way with
