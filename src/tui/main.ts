@@ -10,6 +10,7 @@ import {
 import { resolveReal } from '../core/policy.js';
 import { readRuntimeState, hasSystemd, isMac, isWindows } from '../core/platform.js';
 import type { TunnelProviderName } from '../core/tunnel-providers.js';
+import { resolveTailscaleBin } from '../core/tailscale.js';
 
 const APP = 'Remote Access MCP';
 const SERVICE_NAME = 'remote-access-mcp';
@@ -38,6 +39,39 @@ const TUNNEL_CHOICES: Array<{ label: string; args: string[] }> = [
   { label: 'NPort — quick SSH tunnel', args: ['tunnel', '--provider', 'nport'] },
   { label: 'Direct HTTP — needs a reachable port', args: ['tunnel', '--direct'] },
 ];
+
+function choiceNeedsTailscale(args: string[]): boolean {
+  if (args.includes('--stable')) return true;
+  const index = args.indexOf('--provider');
+  return index >= 0 && ['tailscale', 'tailscale-serve'].includes(args[index + 1] || '');
+}
+
+function tunnelUnavailableReason(args: string[]): string | null {
+  if (choiceNeedsTailscale(args) && !resolveTailscaleBin()) return 'Tailscale CLI is not installed';
+  return null;
+}
+
+function tailscaleInstallHelp(): string {
+  const binaryHint = isMac()
+    ? 'ramcp finds the app CLI automatically at:\n  /Applications/Tailscale.app/Contents/MacOS/Tailscale'
+    : isWindows()
+      ? 'Install Tailscale for Windows and sign in; ramcp finds tailscale.exe on PATH.'
+      : 'Install Tailscale for Linux (https://tailscale.com/download/linux), then sign in.';
+  return [
+    'Tailscale is not installed on this machine, so this connection cannot start.',
+    '',
+    '1. Install Tailscale and sign in to this Mac:',
+    '   https://tailscale.com/download/mac',
+    '2. Connect this device in the Tailscale app.',
+    '3. In the Tailscale admin console enable MagicDNS and HTTPS',
+    '   Certificates, then enable Funnel for this device.',
+    '',
+    binaryHint,
+    '',
+    'No Tailscale account? Press Enter, choose Connection again, and pick',
+    'Auto-select or Cloudflare Quick Tunnel — neither needs Tailscale.',
+  ].join('\n');
+}
 
 function makeScreen(): Screen {
   const screen = blessed.screen({
@@ -220,19 +254,21 @@ function showOperationResult(screen: Screen, box: Box, commandText: string, outp
   const cleanOutput = (output.trim() || '(no output)').replace(/\{/g, '\\{');
   const color = ok ? 'green-fg' : 'red-fg';
   const state = ok ? '✓ Completed successfully' : '✗ Operation failed';
-  box.setContent(`\n{gray-fg}$ ${commandText}{/gray-fg}\n\n${cleanOutput.slice(-11000)}\n\n{${color}}${state}{/${color}}\n\n{bold}Report ID:{/bold} ${reportId}\n{bold}Exit:{/bold} ${code === null ? 'n/a' : code}\n{bold}Time:{/bold} ${elapsedMs}ms${error ? `\n{bold}Error:{/bold} ${detail.replace(/\{/g, '\\{')}` : ''}\n\n{gray-fg}Send the Report ID and this output when reporting a failure.{/gray-fg}`);
+  // Put the verdict and error first. A verbose provider log used to push the
+  // most important line below the fixed-height card, leaving only raw output.
+  box.setContent(`\n{gray-fg}$ ${commandText}{/gray-fg}\n\n{${color}}${state}{/${color}}${error ? `\n{bold}Error:{/bold} ${detail.replace(/\{/g, '\\{')}` : ''}\n{bold}Report ID:{/bold} ${reportId}   {bold}Exit:{/bold} ${code === null ? 'n/a' : code}   {bold}Time:{/bold} ${elapsedMs}ms\n\n${cleanOutput.slice(-4000)}\n\n{gray-fg}Send the Report ID and this output when reporting a failure.{/gray-fg}`);
   footer(screen, 'Enter Back   q Quit');
   screen.onceKey('enter', () => dashboard(screen));
   screen.render();
 }
 
-function showNotice(screen: Screen, title: string, body: string, isError = false): void {
+function showNotice(screen: Screen, title: string, body: string, isError = false, back: () => void = () => dashboard(screen)): void {
   clear(screen);
   header(screen, title);
-  const box = card(screen, isError ? 'ACTION NEEDED' : 'NOTICE', 5, 3, '94%', 13);
+  const box = card(screen, isError ? 'ACTION NEEDED' : 'NOTICE', 4, 3, '94%', 19);
   box.setContent(`\n ${body.replace(/\{/g, '\\{')}`);
   footer(screen, 'Enter Back   q Quit');
-  screen.onceKey('enter', () => dashboard(screen));
+  screen.onceKey('enter', back);
   screen.render();
 }
 
@@ -262,7 +298,9 @@ async function startDetached(screen: Screen, args: string[], label: string): Pro
   const log = path.join(configDir(), 'gateway.log');
   fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
   const beforeSize = fs.existsSync(log) ? fs.statSync(log).size : 0;
-  const box = card(screen, label.toUpperCase(), 5, 3, '94%', 11);
+  // Same height as runCommand's result card: failure details, exit code and
+  // Report ID must remain visible; an 11-row card clipped the verdict.
+  const box = card(screen, label.toUpperCase(), 4, 3, '94%', 20);
   box.setContent(`\n {yellow-fg}Starting in the background…{/yellow-fg}\n\n Command: ramcp ${args.join(' ')}\n Log file: ${log}`);
   footer(screen, 'Please wait — this does not block the interface');
   screen.render();
@@ -286,18 +324,39 @@ async function startDetached(screen: Screen, args: string[], label: string): Pro
     showOperationResult(screen, box, commandText, readLogTail(log), null, error instanceof Error ? error : new Error(String(error)), Date.now() - startedAt);
     return;
   }
-  const wantsTunnel = args.includes('--tunnel') || args.includes('--direct');
+  const wantsTunnel = args[0] === 'tunnel' || args.includes('--tunnel') || args.includes('--direct');
   const deadline = Date.now() + (wantsTunnel ? 20_000 : 8_000);
   let rt = null as ReturnType<typeof readRuntimeState>;
+  let tunnelFailure: string | null = null;
   while (Date.now() < deadline) {
     await sleep(150);
     if (exitState.value) break;
+    if (wantsTunnel) {
+      // A failed tunnel start leaves the local gateway alive by design. The
+      // failure is written to the log, so surface it instead of leaving the
+      // TUI dashboard stuck on "Not connected" with no explanation.
+      const failed = /\[tunnel\] failed:\s*([^\r\n]+)/.exec(readLogSince(log, beforeSize));
+      if (failed) { tunnelFailure = failed[1].trim(); break; }
+    }
     rt = readRuntimeState();
     if (rt && rt.pid === child.pid) {
       if (!wantsTunnel || rt.tunnel_url || rt.direct_url) break;
     }
   }
   const newOutput = readLogSince(log, beforeSize);
+  if (tunnelFailure) {
+    // Stop the half-configured local gateway so Connection can be retried
+    // immediately; it never obtained a public endpoint.
+    try { child.kill('SIGTERM'); } catch { /* already gone */ }
+    const stopDeadline = Date.now() + 2000;
+    while (!exitState.value && Date.now() < stopDeadline) await sleep(100);
+    if (!exitState.value) { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+    await sleep(120);
+    const exitedAfterFailure = exitState.value as DetachedExit | null;
+    showOperationResult(screen, box, commandText, readLogSince(log, beforeSize) || newOutput, null,
+      new Error(`Tunnel setup failed: ${tunnelFailure}`), Date.now() - startedAt);
+    return;
+  }
   const exited = exitState.value as DetachedExit | null;
   if (exited) {
     const error = exited.error || new Error(exited.signal ? `terminated by signal ${exited.signal}` : `exited with code ${exited.code} before the gateway became ready`);
@@ -393,8 +452,14 @@ function tunnelMenu(screen: Screen): void {
     ]);
     return;
   }
-  const items = [...TUNNEL_CHOICES.map((c) => c.label), 'Back'];
-  const actions = [...TUNNEL_CHOICES.map((c) => () => { void startDetached(screen, c.args, 'Open Connection'); }), () => dashboard(screen)];
+  const items = [...TUNNEL_CHOICES.map((c) => tunnelUnavailableReason(c.args) ? `${c.label} — unavailable` : c.label), 'Back'];
+  const actions = [...TUNNEL_CHOICES.map((c) => () => {
+    if (tunnelUnavailableReason(c.args)) {
+      showNotice(screen, 'Tailscale Not Installed', tailscaleInstallHelp(), true, () => tunnelMenu(screen));
+      return;
+    }
+    void startDetached(screen, c.args, 'Open Connection');
+  }), () => dashboard(screen)];
   sectionMenu(screen, 'Connection', items, actions);
 }
 
@@ -464,7 +529,7 @@ function setupPaths(screen: Screen, cfg: RamcpConfig): void {
 function setupTunnel(screen: Screen): void {
   clear(screen);
   header(screen, 'Setup · Step 2 of 3 · Connection');
-  const items = ['Local only (add a tunnel later)', ...TUNNEL_CHOICES.map((c) => c.label)];
+  const items = ['Local only (add a tunnel later)', ...TUNNEL_CHOICES.map((c) => tunnelUnavailableReason(c.args) ? `${c.label} — unavailable` : c.label)];
   const list = blessed.list({
     parent: screen, top: 5, left: 4, width: '92%', height: Math.min(items.length + 3, 16),
     label: ' How should the gateway connect? ', border: { type: 'line' }, keys: true,
@@ -474,7 +539,12 @@ function setupTunnel(screen: Screen): void {
   footer(screen); screen.append(list); list.focus(); screen.render();
   list.once('select', (_x, index) => {
     if (index === 0) finishWizard(screen, ['start']);
-    else finishWizard(screen, TUNNEL_CHOICES[index - 1].args);
+    else {
+      const choice = TUNNEL_CHOICES[index - 1];
+      if (tunnelUnavailableReason(choice.args)) {
+        showNotice(screen, 'Tailscale Not Installed', tailscaleInstallHelp(), true, () => setupTunnel(screen));
+      } else finishWizard(screen, choice.args);
+    }
   });
 }
 
@@ -531,6 +601,7 @@ function diagnostics(screen: Screen): void {
   clear(screen);
   header(screen, 'Diagnostics');
   const cfg = loadConfig(); const rt = readRuntimeState();
+  const tailscaleBin = resolveTailscaleBin();
   const box = card(screen, 'HEALTH CHECK', 4, 2, '96%', 19);
   const diagnosticLines = [
     statusLine('Configuration', 'ok', configPath()),
@@ -540,6 +611,7 @@ function diagnostics(screen: Screen): void {
     statusLine('Filesystem', cfg.tokens.some(t => t.allowed_paths.length) ? 'ok' : 'warn', `${cfg.tokens.reduce((n, t) => n + t.allowed_paths.length, 0)} allowed path(s)`),
     statusLine('Tunnel', rt?.tunnel_url ? 'ok' : 'off', rt?.tunnel_url || 'Not connected'),
     statusLine('Autostart service', serviceInstalled() ? 'ok' : 'off', serviceInstalled() ? 'Installed' : 'Not installed'),
+    statusLine('Tailscale CLI', tailscaleBin ? 'ok' : 'warn', tailscaleBin || 'Not installed — choose Auto or Cloudflare for a quick tunnel'),
   ];
   box.setContent(`\n ${diagnosticLines.join('\n ')}\n\n {gray-fg}For provider-level diagnostics use \`ramcp doctor\` from the shell.{/gray-fg}`);
   footer(screen, 'Enter Back   q Quit'); screen.onceKey('enter', () => dashboard(screen)); screen.render();

@@ -1,3 +1,9 @@
+# 5.0.1 — 2026-12-27
+
+- TUI now marks Tailscale Funnel/Serve as unavailable when the Tailscale CLI is missing, with an actionable install/sign-in/MagicDNS/HTTPS/Funnel guide and a suggestion to use Auto or Cloudflare Quick Tunnel instead.
+- Detached tunnel starts now wait for the actual public/direct endpoint (not just the local listener), detect `[tunnel] failed:` in the new log, show the failure reason and log in a full-size result card, and stop the half-configured local gateway so Connection can be retried immediately.
+- Operation results put verdict/error/report metadata before verbose logs so failures cannot be pushed below the visible area of the fixed-height TUI card.
+
 # 5.0.0 — 2026-12-26
 
 ## Security and breaking changes
